@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     VLLM_METAL_GGUF_FAST_QMV: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
     VLLM_METAL_QWEN4_BATCH_DECODE: bool = True
+    VLLM_METAL_QWEN4_FAST_DECODE: bool = False
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS: int = 0
@@ -177,6 +178,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block and run on a slower, position-exact path (default on). Set to "0"
     # to restore the packed row.
     "VLLM_METAL_QWEN4_BATCH_DECODE": _bool("VLLM_METAL_QWEN4_BATCH_DECODE", True),
+    # Qwen4: run decode-only steps through merged projections and fused glue
+    # kernels (opt-in; see attention/impls/qwen4_fast.py). Keeps a second copy
+    # of the merged weights, about 13 GiB for the 35B model. Outputs are not
+    # bit-identical to the reference path. Set to "1" to enable.
+    "VLLM_METAL_QWEN4_FAST_DECODE": _bool("VLLM_METAL_QWEN4_FAST_DECODE", False),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
     # elementwise glue. Bitwise-identical on the quantized serving path;

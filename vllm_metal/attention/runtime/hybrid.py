@@ -26,6 +26,7 @@ from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
+from vllm_metal.attention.impls import qwen4_fast
 from vllm_metal.attention.impls.qsa import is_qsa
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
@@ -210,6 +211,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         if any(kind.spec is PLE_STATE_KIND for kind in state_kinds):
             prepare_packed_decode(model)
             self.decode_rows_as_batch = envs.VLLM_METAL_QWEN4_BATCH_DECODE
+            if envs.VLLM_METAL_QWEN4_FAST_DECODE and self.decode_rows_as_batch:
+                qwen4_fast.install(model)
+                qwen4_fast.set_enabled(True)
         for kind, state_cache in zip(state_kinds, self.state_caches, strict=True):
             patched += walk_and_wrap(
                 model,
