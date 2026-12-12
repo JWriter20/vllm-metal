@@ -143,7 +143,10 @@ class _LoRALinearBase(_LoRASlots):
         return self.base_layer.bias
 
     def __call__(self, x: mx.array) -> mx.array:
-        y = self.base_layer(x)
+        return self.add_lora(x, self.base_layer(x))
+
+    def add_lora(self, x: mx.array, y: mx.array) -> mx.array:
+        """Add this step's adapter deltas to ``y``, the base output for ``x``."""
         if self.punica_wrapper is None or self.punica_wrapper.no_lora:
             return y
 

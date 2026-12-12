@@ -22,6 +22,7 @@ from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls import qwen4_fast
 from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
@@ -219,6 +220,12 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 # still find Bailing's KDA, which sits under ``attention``.
                 attr_names=(kind.spec.layer_name, *DEFAULT_ATTN_ATTR_NAMES),
             )
+        if envs.VLLM_METAL_QWEN4_FAST_DECODE and self.decode_rows_as_batch:
+            # Qwen4 only: no other family sets ``decode_rows_as_batch``.
+            layers = qwen4_fast.install(model)
+            qwen4_fast.set_enabled(True)
+            qwen4_fast.set_check(envs.VLLM_METAL_QWEN4_FAST_DECODE_CHECK)
+            logger.info("Qwen4 fast decode path on for %d layers", layers)
         return patched
 
     def _wrap_state_module(

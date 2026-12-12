@@ -116,6 +116,9 @@ class GDNPagedAttentionWrapper(nn.Module):
     module unchanged.
     """
 
+    # Set per instance by the Qwen4 fast decode path (opt-in); None elsewhere.
+    _q4_fast_plan: Any = None
+
     def __init__(
         self,
         inner: nn.Module,
@@ -150,6 +153,13 @@ class GDNPagedAttentionWrapper(nn.Module):
         if ctx is None:
             # GDN is recurrent — does not use position_ids; drop it.
             return self._inner(x, mask=mask, cache=cache)
+
+        if self._q4_fast_plan is not None:
+            from vllm_metal.attention.impls import qwen4_fast
+
+            output = qwen4_fast.gdn_decode(self, x, ctx)
+            if output is not None:
+                return output
 
         # A decode-only step may arrive as a batch of rows, ``(N, 1, D)``.
         batch_rows = x.shape[0] > 1

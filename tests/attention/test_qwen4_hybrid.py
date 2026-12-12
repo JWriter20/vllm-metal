@@ -570,7 +570,7 @@ class TestQSAPaged:
                                 cache=reference_caches[req],
                                 position_ids=position_ids(req, start, n),
                             )
-                        )
+                        ).astype(mx.float32)
                     )
                 )
 
@@ -661,6 +661,7 @@ class TestQSAPaged:
                 )
                 if batch_rows:
                     logits = logits.reshape(1, len(positions), -1)
+                logits = logits.astype(mx.float32)
                 outputs = [logits]
                 runtime.extend_forward_eval_outputs(outputs)
                 mx.eval(*outputs)
