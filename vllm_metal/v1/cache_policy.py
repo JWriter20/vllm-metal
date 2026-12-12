@@ -508,6 +508,9 @@ class ModelCachePolicy:
         inkling_plan = getattr(self._runner, "inkling2_plan", None)
         if inkling_plan is not None:
             return inkling_plan.cache_layer_configs(block_size, torch_dtype)
+        deepseek_plan = getattr(self._runner, "deepseek_v41_plan", None)
+        if deepseek_plan is not None:
+            return deepseek_plan.cache_layer_configs(block_size, torch_dtype)
         config = get_config()
         use_turboquant = self._use_turboquant(config)
 
@@ -685,6 +688,18 @@ class ModelCachePolicy:
 
     def _initialize_upstream_storage(self, kv_cache_config: KVCacheConfig) -> None:
         self.validate_paged_attention_support()
+        deepseek_plan = getattr(self._runner, "deepseek_v41_plan", None)
+        if deepseek_plan is not None:
+            from vllm_metal.attention.runtime.deepseek_v41 import DeepseekV41Runtime
+
+            deepseek_runtime = DeepseekV41Runtime(deepseek_plan)
+            deepseek_runtime.initialize_from_config(kv_cache_config)
+            deepseek_runtime.patch_model(self._runner.model)
+            self._runner.install_paged_attention_runtime(
+                deepseek_runtime,
+                block_size=deepseek_runtime.kv_group_block_sizes()[0],
+            )
+            return
         inkling_plan = getattr(self._runner, "inkling2_plan", None)
         if inkling_plan is not None:
             from vllm_metal.attention.runtime.inkling2 import Inkling2Runtime
@@ -990,6 +1005,12 @@ class WorkerCachePlanner:
                 "--kv-cache-memory-bytes (the pool's size) or "
                 "--gpu-memory-utilization (the share for weights and pool)."
             )
+        deepseek_plan = getattr(self._worker.model_runner, "deepseek_v41_plan", None)
+        if explicit is None and deepseek_plan is not None:
+            # Its blocks only count tokens (the state lives per request), so
+            # size the placeholder pool to admit max_num_seqs full contexts
+            # instead of handing it the whole budget.
+            explicit = deepseek_plan.pool_bytes(cache_config.block_size, 2)
         fraction = (
             self._memory_fraction()
             if explicit is None
