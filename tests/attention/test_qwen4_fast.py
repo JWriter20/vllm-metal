@@ -177,14 +177,19 @@ def test_moe_block_matches_reference(layer, rows, fused) -> None:
 ADAPTER_EVERYWHERE, ADAPTER_SHARED_EXPERT = 11, 12
 
 
-def _wrap_with_adapters(layer) -> PunicaWrapperMLX:
+def _wrap_with_adapters(
+    layer, punica=None, *, both_everywhere: bool = False, scale: float = 0.3
+) -> PunicaWrapperMLX:
     """Wrap every linear of ``layer`` as a served model has them.
 
     One adapter has weights on every linear, the other only on the shared
     expert, like the production adapters, which leave the residuals alone.
     """
-    punica = PunicaWrapperMLX(max_num_batched_tokens=16, max_batches=16, max_loras=2)
-    mx.random.seed(21)
+    if punica is None:
+        punica = PunicaWrapperMLX(
+            max_num_batched_tokens=16, max_batches=16, max_loras=2
+        )
+        mx.random.seed(21)
 
     def wrap(path: str, module: nn.Module) -> None:
         for name, child in list(module.children().items()):
@@ -199,12 +204,13 @@ def _wrap_with_adapters(layer) -> PunicaWrapperMLX:
                 wrap(child_path, child)
                 continue
             wrapped.set_mapping(punica)
-            slots = [0] + ([1] if "shared_expert." in child_path else [])
+            targeted = both_everywhere or "shared_expert." in child_path
+            slots = [0] + ([1] if targeted else [])
             for slot in slots:
                 wrapped.set_lora(
                     slot,
-                    0.3 * mx.random.normal((4, wrapped.input_size)),
-                    0.3 * mx.random.normal((wrapped.output_size, 4)),
+                    scale * mx.random.normal((4, wrapped.input_size)),
+                    scale * mx.random.normal((wrapped.output_size, 4)),
                 )
             module[name] = wrapped
 
@@ -291,11 +297,46 @@ def _paged_models():
     return runtime, reference.language_model, paged_lm
 
 
-def _decode_logits(fast: bool, *, check_plans: bool = True) -> list[np.ndarray]:
+REQUEST_ADAPTERS = {"a": ADAPTER_EVERYWHERE, "b": 0, "c": ADAPTER_SHARED_EXPERT}
+
+
+def _route_gdn_adapters(runtime, paged_lm) -> None:
+    """Wrap the GDN projections and give each request its adapter per step."""
+    punica = None
+    for decoder_layer in paged_lm.model.layers:
+        if decoder_layer.is_linear:
+            punica = _wrap_with_adapters(
+                decoder_layer.linear_attn._inner,
+                punica,
+                both_everywhere=True,
+                scale=0.1,
+            )
+    populate = runtime.populate_step_context
+
+    def populate_with_adapters(*, req_ids, ctx, **kwargs):
+        counts = np.diff(ctx.cu_seqlens)
+        _use_adapters(
+            punica,
+            tuple(
+                REQUEST_ADAPTERS[req]
+                for req, count in zip(req_ids, counts, strict=True)
+                for _ in range(count)
+            ),
+        )
+        return populate(req_ids=req_ids, ctx=ctx, **kwargs)
+
+    runtime.populate_step_context = populate_with_adapters
+
+
+def _decode_logits(
+    fast: bool, *, check_plans: bool = True, gdn_adapters: bool = False
+) -> list[np.ndarray]:
     with pytest.MonkeyPatch.context() as patch:
         if fast:
             patch.setenv("VLLM_METAL_QWEN4_FAST_DECODE", "1")
         runtime, reference_lm, paged_lm = _paged_models()
+    if gdn_adapters:
+        _route_gdn_adapters(runtime, paged_lm)
     assert qwen4_fast.enabled() == fast
     layer_class = type(paged_lm.model.layers[0])
     assert getattr(layer_class, "_q4_fast", False) == fast
@@ -359,3 +400,22 @@ def test_paged_decode_steps_match_the_reference_path() -> None:
     for want_logits, got_logits in zip(want[:5], got[:5], strict=True):
         np.testing.assert_array_equal(got_logits, want_logits)
     assert any(not np.array_equal(w, g) for w, g in zip(want[5:], got[5:], strict=True))
+
+
+def test_gdn_decode_adds_each_rows_adapter() -> None:
+    """Adapter deltas on the GDN projections, a different adapter or none per
+    request: the fast GDN step adds them on the right slice of its merged
+    projection and on the output projection, as the reference path does."""
+    plain = _decode_logits(fast=False)
+    want = _decode_logits(fast=False, gdn_adapters=True)
+    got = _decode_logits(fast=True, gdn_adapters=True)
+    for want_logits, got_logits in zip(want, got, strict=True):
+        scale = float(np.abs(want_logits).max())
+        np.testing.assert_allclose(got_logits, want_logits, rtol=0, atol=0.1 * scale)
+    # The adapters matter: without them the rows that use one give logits
+    # further away than the bound above.
+    changed = [
+        float(np.abs(w - p).max() / np.abs(p).max())
+        for w, p in zip(want[5:], plain[5:], strict=True)
+    ]
+    assert sum(change > 0.1 for change in changed) >= 4, changed
