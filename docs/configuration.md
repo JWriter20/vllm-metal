@@ -21,6 +21,8 @@ vllm-metal validates these variables when the engine configuration is created an
 | `VLLM_METAL_DECODE_PIPELINE` | `1` | One-step-ahead decode sampling pipeline: eligible pure-decode greedy or native-random steps (including seeded requests) defer the sampling sync one step so the next step's graph build and submit overlap the in-flight GPU forward. Greedy output is unchanged. Disabled automatically when speculative decoding is configured. Set to `0` to force the fully synchronous per-step sample path. |
 | `VLLM_METAL_COMPILED_MLP` | `0` | Opt-in compiled stateless-MLP dispatch: decode-shaped MLP/MoE block calls run through an `mx.compile` trace, fusing the per-layer elementwise glue and cutting the per-step op count. Outputs are bitwise identical to the eager dispatch for quantized checkpoints (unquantized fp16 fusion may differ at the ulp level). LoRA serves keep the eager path. Off by default while the dispatch gathers serve mileage; set to `1` to enable. |
 | `VLLM_METAL_NATIVE_SAMPLING` | `1` | Sample non-greedy requests (temperature, top-k, top-p, min-p) with MLX instead of torch, including prefill first tokens, mixed steps, and deferred decode; greedy output is unchanged, and random outputs can differ from torch for the same seed. Unseeded key derivation is stateless, but the runner keeps a global zero-based counter: random rows share a key hashed from the engine seed and counter in a separate domain from seeded requests. Unseeded draws depend on scheduling, sub-batch order, and batch composition, reproducible only for a fixed request schedule. Each native random sub-batch advances the counter once (decode and prefill separately), while greedy-only, seeded-only, and torch-fallback calls do not. Deferred decode advances it at graph construction, not resolution. Unseeded sequences change from the previous split-chain scheme; seeded request keys are unchanged. A seeded request draws from its own MLX key derived from the seed and its output position, so draws are reproducible given identical logits, sampling parameters, seed, and position. End-to-end token reproducibility also requires a compatible execution environment and batching conditions: batch shape can change logits numerics, and native and torch-fallback paths use different random streams. Seeded deferred decode uses the pre-submit generated-token count as its output position. A sub-batch falls back to torch when any request uses penalties, sample logprobs, allowed-token IDs, bad words, or `logit_bias`, or has not yet generated its `min_tokens`, and every sub-batch does when the step has structured output. With speculation configured, plain decode rows and completed prefills can still use native random sampling. Scheduled drafts use greedy verification. The shared Metal draw changes the random stream, so seeded token sequences can change on upgrade. The PyTorch MPS backend rejects `logit_bias` and `min_tokens`. Set to `0` to sample all non-greedy steps with torch. |
+| `VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS` | `0` | Decode-first scheduling: while any request is generating, an engine step carries at most this many prefill tokens, after the tokens of the generating requests. `0` disables it. See [Decode-first scheduling](#decode-first-scheduling). |
+| `VLLM_METAL_DECODE_FIRST_INTERVAL` | `1` | With decode-first scheduling, only one engine step in this many carries prefill tokens while requests are generating. |
 | `VLLM_METAL_MLA_KERNEL` | `0` | Enable the experimental absorbed-MLA single-pass Metal decode kernel ([RFC #360](https://github.com/vllm-project/vllm-metal/issues/360)). Off by default; the MLA wrapper falls back to the MLX SDPA per-request slow path. Set to `1` to route absorbed-MLA decode through the kernel when the workload matches the instantiated specialization (`kv_lora_rank=512`, `qk_rope_head_dim=64`, `block_size ∈ {16, 32}`, fp16/bf16, decode-only). At startup the engine logs whether decode-only batches take the kernel and, if not, why. |
 | `VLLM_METAL_BUILD_FROM_SOURCE` | `0` | Compile the native `_paged_ops` Metal extension from source at runtime instead of loading the prebuilt artifact shipped in the wheel. For kernel developers / source installs; requires the Xcode command-line tools (`clang++`). Off by default — release wheels ship the `.so` prebuilt. See [Contributing](CONTRIBUTING.md). |
 | `VLLM_METAL_SPEC_VERIFY_WINDOW` | `0` | Enable spec-decode verification window mode ([issue #465](https://github.com/vllm-project/vllm-metal/issues/465)): the K+1 verification rows share each KV block load instead of re-reading the context per row. Off by default; non-hybrid verify windows keep the expanded per-token layout. Outputs are bitwise identical either way; the win is chip- and shape-dependent (measured up to +40% e2e at concurrency 16-32 with 8k contexts on M2/M3 Ultra, and regressions single-stream on M4 Pro and at concurrency 32 on M2 Max). Non-hybrid MLA models and head sizes above 256 use the expanded layout. Hybrid GDN targets force window mode when speculative decoding is configured (their state scan needs one segment per request); hybrid speculation with head sizes above 256 or non-GDN state families is rejected. The same opt-in also merges the `draft_model` proposer's small committed-token ingest into one window per request (head sizes above 256 keep the expanded layout there too); single-stream TPOT is within run-to-run noise of the expanded ingest (0.6B pair, 8k prefix, M4 Pro), and generated tokens are identical. With speculative decoding on, the engine logs at startup which layout the verify windows and the draft model's committed-token ingest use, and why. |
@@ -75,6 +77,32 @@ The Gemma 4 vision sidecar sets `disable_chunked_mm_input` on the scheduler conf
 
 The MLX backend supports `--async-scheduling-depth 2` (the default); larger
 depths are rejected. `--masked-token-ids` is not supported on MLX.
+
+### Decode-first scheduling
+
+vLLM fills an engine step with as many prompt tokens as
+`--max-num-batched-tokens` allows, and on one GPU a step takes as long as its
+tokens do: every request that is already generating waits out the whole
+prefill, seconds for a long prompt. Lowering `--max-num-batched-tokens` shortens
+the wait, but also cuts prefill into small steps when nothing is generating,
+and a prefill scheduled ahead of the generating requests can still use up the
+step.
+
+Set `VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS` to bound the wait instead. While
+any request is generating:
+
+- generating requests are scheduled first, so every step carries their tokens;
+- a step carries at most that many prefill tokens on top of them;
+- with `VLLM_METAL_DECODE_FIRST_INTERVAL=N`, only one step in N carries prefill
+  tokens; the others decode alone.
+
+The longest gap between two tokens of a stream is then about the time one such
+chunk takes, and the average time per token grows by that time divided by N.
+Prefill gets the rest of the GPU, so prompts that arrive while others generate
+take longer to produce their first token; while nothing is generating, prefill
+uses the whole token budget as before. It is not applied with pipeline or data
+parallelism, diffusion models, `--no-enable-chunked-prefill` or a custom
+`--scheduler-cls`.
 
 ## Full-vocabulary output logprobs
 
