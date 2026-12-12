@@ -1463,19 +1463,27 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             "mixed_decode_fallback",
             "mixed_prefill_fallback",
         )
-        fully_native = blocker in ("eligible", "eligible_mixed", "speculative_mixed")
+        # A structured-output mask is applied before sampling, so constrained
+        # rows sample natively; a logit bias still needs the torch sampler.
+        fully_native = blocker in (
+            "eligible",
+            "eligible_mixed",
+            "speculative_mixed",
+            "grammar_output",
+            "structured_output",
+        )
         if mixed:
             state.sampling_params.top_k = 1
             if blocker == "mixed_decode_fallback":
-                state.sampling_params.presence_penalty = 0.5
+                state.sampling_params.logit_bias = {0: -1.0}
             prefill = mr.PrefillRequest(
                 req_id="p0",
                 token_ids=[5],
                 sampling_params=SamplingParams(
                     temperature=0.7,
                     top_k=1,
-                    presence_penalty=(
-                        0.5 if blocker == "mixed_prefill_fallback" else 0.0
+                    logit_bias=(
+                        {0: -1.0} if blocker == "mixed_prefill_fallback" else None
                     ),
                 ),
                 block_ids=[[1]],
@@ -1509,10 +1517,7 @@ class TestV1MetalModelRunnerSpecDecodeVerification:
             runner._sampler.forward.assert_not_called()
         else:
             runner._sampler.forward.assert_called_once()
-        if blocker == "eligible" or mixed:
-            assert runner._native_sampling_step == expected_steps
-        else:
-            assert runner._native_sampling_step == 0
+        assert runner._native_sampling_step == expected_steps
         if mixed:
             output = batch.to_model_runner_output()
             assert output.req_ids == ["p0", "r0"]
@@ -3747,7 +3752,7 @@ class TestDeferredDecodeSampleThreading:
         prefill = prefill._replace(
             req_id="p0",
             sampling_params=SamplingParams(
-                temperature=0.7, top_k=1, presence_penalty=0.5
+                temperature=0.7, top_k=1, logit_bias={0: -1.0}
             ),
         )
         decode_reqs = [("r0", state)]

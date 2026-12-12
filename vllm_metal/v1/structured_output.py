@@ -13,7 +13,6 @@ from typing import Any
 
 import mlx.core as mx
 import numpy as np
-import torch
 
 try:
     import xgrammar as xgr
@@ -22,7 +21,6 @@ except ImportError:
 
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-from vllm_metal.tensor_bridge import torch_to_mlx
 from vllm_metal.v1.spec_decode import PagedDecodeSegment, SpeculativeDecodeController
 
 
@@ -56,7 +54,7 @@ class MetalStructuredOutputApplier:
         - Decode request i  → row cu_seqlens[i] of logits[0]
         - Prefill request j → last-token row per sequence (from cu_seqlens)
 
-        The CPU/xgrammar bridge copies only the constrained rows (n_constrained × vocab)
+        The bitmask is expanded on the device for the constrained rows only (n_constrained × vocab)
         rather than the full (total_tokens × vocab) plane, then scatters the
         modified rows back into logits via MLX indexed assignment.
 
@@ -229,27 +227,25 @@ class MetalStructuredOutputApplier:
         if not constrained:
             return logits
 
-        # --- CPU/xgrammar bridge: operate only on constrained rows ---
-        #
-        # Copy only the n_constrained rows (not total_tokens) to CPU float32.
-        # Explicit float32 cast: numpy has no bfloat16 dtype, and np.array()
-        # forces MLX evaluation, producing an independent writable copy.
-        original_dtype = logits.dtype
+        # Expand the packed int32 bitmask on the device: a token stays when
+        # its bit is set, as ``xgr.apply_token_bitmask_inplace`` does, and
+        # logits past the bitmask's width are left alone. No row leaves the
+        # device and nothing is copied per vocabulary entry on the CPU.
         logit_rows = [logit_row for logit_row, _ in constrained]
-        rows_np = np.array(
-            logits[0, logit_rows, :].astype(mx.float32)
-        )  # (n_constrained, vocab)
-        rows_torch = torch.from_numpy(rows_np)
-
         bitmask_rows = [bitmask_row for _, bitmask_row in constrained]
-        rows_bitmask = torch.from_numpy(grammar_bitmask[bitmask_rows])
-        # Both tensors are compact CPU batches with matching row order.
-        xgr.apply_token_bitmask_inplace(rows_torch, rows_bitmask)
-
-        # xgrammar has finished writing these local rows; MLX can share them.
-        rows_mlx = torch_to_mlx(rows_torch).astype(
-            original_dtype
-        )  # (n_constrained, vocab)
+        words = mx.array(np.ascontiguousarray(grammar_bitmask[bitmask_rows]))
+        vocab_size = logits.shape[-1]
+        covered = min(vocab_size, words.shape[-1] * 32)
+        token_ids = mx.arange(covered, dtype=mx.int32)
+        bits = mx.right_shift(words[:, token_ids >> 5], token_ids & 31) & 1
+        allowed = bits != 0
+        if covered < vocab_size:
+            allowed = mx.concatenate(
+                [allowed, mx.ones((len(logit_rows), vocab_size - covered), mx.bool_)],
+                axis=-1,
+            )
+        rows = logits[0, logit_rows, :]
+        rows_mlx = mx.where(allowed, rows, mx.array(-mx.inf, dtype=rows.dtype))
 
         # logits[0] produces a new lazy computation node (not a Python alias of
         # logits), so __setitem__ here does not mutate the caller-held logits array.
