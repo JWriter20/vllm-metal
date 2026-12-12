@@ -1180,6 +1180,17 @@ class MetalPlatform(Platform):
         if parallel_config.data_parallel_size > 1:
             cls._register_dp_ray_worker_setup_hook(parallel_config.ray_runtime_env)
 
+        # After every change to async scheduling above.
+        from vllm_metal.v1.decode_first import install as install_decode_first
+
+        if install_decode_first(vllm_config):
+            logger.info(
+                "Decode-first scheduling: while requests are decoding, at most "
+                "%d prefill tokens per step, on one step in %d.",
+                envs.VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS,
+                envs.VLLM_METAL_DECODE_FIRST_INTERVAL,
+            )
+
         # Last, after every fail-fast: default the MLX command-buffer memory
         # limit where the memory trade is safe (policy on the class constants
         # above; spawned engine workers inherit the environment).

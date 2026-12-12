@@ -122,6 +122,8 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_BATCH_DECODE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
+    VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS: int = 0
+    VLLM_METAL_DECODE_FIRST_INTERVAL: int = 1
     VLLM_METAL_MLA_KERNEL: bool = False
     VLLM_METAL_DISABLE_NAX: bool = False
     VLLM_METAL_NAX_GQA_PREFILL: bool = True
@@ -187,6 +189,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sampling on torch. Speculative drafts still use greedy verification.
     # Set to "0" to sample every non-greedy step with the torch sampler.
     "VLLM_METAL_NATIVE_SAMPLING": _bool("VLLM_METAL_NATIVE_SAMPLING", True),
+    # Decode-first scheduling (off at 0): while any request is decoding, an
+    # engine step carries at most this many prefill tokens, after the decode
+    # tokens, so a long prompt holds up running requests for one such chunk
+    # rather than for --max-num-batched-tokens tokens. Prefill uses the whole
+    # budget while nothing is decoding.
+    "VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS": _int(
+        "VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS", 0, minimum=0
+    ),
+    # With decode-first scheduling, only every Nth step carries prefill tokens
+    # while requests are decoding; the steps in between decode alone.
+    "VLLM_METAL_DECODE_FIRST_INTERVAL": _int(
+        "VLLM_METAL_DECODE_FIRST_INTERVAL", 1, minimum=1
+    ),
     # Experimental MLA Metal decode kernel (RFC #360). Off by default —
     # the MLA wrapper uses the MLX SDPA per-request slow path unless
     # this opt-in is set. Set to "1" to route absorbed-MLA decode
