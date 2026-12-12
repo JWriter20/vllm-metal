@@ -57,6 +57,7 @@ from vllm_metal.attention.impls.mm_prefix import (
     build_mm_prefix_rows,
     image_block_path,
 )
+from vllm_metal.attention.impls.qsa import QSALayer
 from vllm_metal.attention.impls.turboquant_prefill import (
     _AttentionBatch,
     _turboquant_prefill_plan,
@@ -677,6 +678,7 @@ def sdpa_forward(
     position_embeddings: tuple[mx.array, mx.array] | None = None,
     attention_contract: AttentionContract = DEFAULT_ATTENTION_CONTRACT,
     llama4_scaling: tuple[float, int] | None = None,
+    qsa: QSALayer | None = None,
 ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
     """Full SDPA forward pass: project → norm/RoPE → Metal kernel.
 
@@ -686,6 +688,9 @@ def sdpa_forward(
 
     ``llama4_scaling`` is ``(beta, original_max_position_embeddings)`` for
     attention that scales queries by position after RoPE (Ministral 3).
+
+    ``qsa`` holds the indexer keys of a Qwen Sparse Attention layer; rows
+    whose context exceeds the indexer budget attend only its selected blocks.
 
     Returns:
         Tuple of (output, kv_pair) where kv_pair is (keys, values)
@@ -808,6 +813,7 @@ def sdpa_forward(
     max_seq_len = meta.max_seq_len
 
     v_centroids: mx.array | None = None
+    qsa_qk: mx.array | None = None
     if shared_kv is not None or read_existing_kv:
         # YOCO shared layer / MTP read-existing layer: the authoritative K/V
         # already lives in the paged cache.  Skip writes to avoid redundant
@@ -880,6 +886,18 @@ def sdpa_forward(
         )
         # Rebind so next layer / decode step uses the updated cache
         kv_cache.replace_layer_cache(layer_idx, new_k_cache, new_v_cache)
+        if qsa is not None:
+            qsa_qk = qsa.write_index_keys(
+                inner,
+                x,
+                ctx,
+                kv_cache=kv_cache,
+                layer_idx=layer_idx,
+                group_index=None if ctx.kv_groups is None else group_index,
+                raw_block_tables=raw_block_tables,
+                slot_mapping=slot_mapping,
+                cache_block_size=cache_block_size,
+            )
 
     # --- Attention: paged attention primitive (read-only) ---
     # The primitive normally participates in MLX's lazy graph and is
@@ -1097,6 +1115,42 @@ def sdpa_forward(
             # allocates its K/V pair against the same workspace reservation.
             mx.synchronize()
             del k16, v16
+    elif (
+        qsa is not None
+        and qsa_qk is not None
+        and (
+            out := qsa.forward(
+                inner,
+                ctx,
+                q_3d,
+                qsa_qk,
+                kv_cache=kv_cache,
+                layer_idx=layer_idx,
+                group_index=None if ctx.kv_groups is None else group_index,
+                block_tables=block_tables,
+                cache_block_size=cache_block_size,
+                scale=attn_scale,
+                gqa_factor=n_heads // cache_kv_heads,
+                dense=lambda query, batch, tables: ops.paged_attention_primitive(
+                    query,
+                    kernel_k_cache,
+                    kernel_v_cache,
+                    cache_kv_heads,
+                    attn_scale,
+                    attn_softcap,
+                    tables,
+                    batch.seq_lens,
+                    batch.cu_seqlens_q,
+                    kernel_block_size,
+                    batch.max_seq_len,
+                    layer_sliding_window,
+                    **_gqa_disabled_kwargs(ctx),
+                ),
+            )
+        )
+        is not None
+    ):
+        pass
     else:
         paged_kwargs: dict[str, Any] = _whole_batch_decode_routing_kwargs(
             ctx, q_3d.shape[0], ops

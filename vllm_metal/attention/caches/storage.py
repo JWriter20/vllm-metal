@@ -134,6 +134,13 @@ class CacheViews(Sequence[mx.array]):
         region = self.descriptors[index][0]
         self.storage.buffers[region] = mx.depends(self.storage.buffers[region], [value])
 
+    def gather_coords(
+        self, index: int, block_ids: mx.array, row_ids: mx.array
+    ) -> mx.array:
+        """Read ``view[block_ids, row_ids]`` from a layer's shared-pool view."""
+        _, _, strides, _, _ = self.descriptors[index]
+        return gather_cache_coords(self[index], block_ids, row_ids, strides[0])
+
     def gather_rows(self, index: int, ids: mx.array) -> mx.array:
         """Read selected rows from a layer's shared-pool view."""
         _, _, strides, _, _ = self.descriptors[index]

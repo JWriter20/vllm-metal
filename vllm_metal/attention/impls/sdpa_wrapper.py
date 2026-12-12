@@ -24,6 +24,7 @@ import mlx.nn as nn
 from vllm_metal.attention.attention_contracts import attention_contract_for
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.context import OffsetCache, get_context
+from vllm_metal.attention.impls.qsa import QSALayer
 from vllm_metal.attention.impls.sdpa import (
     _float32_sinks,
     sdpa_forward,
@@ -85,6 +86,7 @@ class SDPAPagedAttentionWrapper(nn.Module):
         object.__setattr__(self, "_mk_attention_contract", contract)
         object.__setattr__(self, "_mk_llama4_scaling", llama4_scaling)
         object.__setattr__(self, "_mk_looped", looped)
+        object.__setattr__(self, "_mk_qsa", None)
         # For compact caches (hybrid models), cache_idx maps to the
         # per-type cache array.  Defaults to layer_idx for non-hybrid.
         object.__setattr__(
@@ -146,6 +148,10 @@ class SDPAPagedAttentionWrapper(nn.Module):
             cache_idx if cache_idx is not None else self._mk_layer_idx,
         )
 
+    def bind_qsa(self) -> None:
+        """Route rows past the indexer budget through sparse attention (QSA)."""
+        object.__setattr__(self, "_mk_qsa", QSALayer())
+
     def _paged_cache_idx(self, cache: Any) -> int:
         """Return the KV cache layer this call reads and writes."""
         if not self._mk_looped:
@@ -206,6 +212,7 @@ class SDPAPagedAttentionWrapper(nn.Module):
             shared_kv=shared_kv,
             position_embeddings=position_embeddings,
             attention_contract=self._mk_attention_contract,
+            qsa=self._mk_qsa,
         )
 
         # YOCO models (Gemma4) expect (output, shared_kv, offset) return.

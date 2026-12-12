@@ -70,6 +70,7 @@ def initialize_hybrid_runtime(
     head_dim=64,
     prefix_caching=False,
     mla=False,
+    index_key_dim=0,
 ):
     """Build the test runtime from vLLM's real grouping and placement functions."""
     from dataclasses import replace
@@ -99,6 +100,8 @@ def initialize_hybrid_runtime(
         num_kv_heads=num_kv_heads,
         head_size=head_dim,
         dtype=MLX_TO_TORCH_DTYPE[runtime._dtype],
+        # QSA keeps its indexer keys behind the values.
+        **({"head_size_v": head_dim + index_key_dim} if index_key_dim else {}),
     )
     states = [
         kind.state_cache_spec(

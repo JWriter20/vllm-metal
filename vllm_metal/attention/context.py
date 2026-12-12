@@ -156,6 +156,15 @@ class PagedAttentionContext:
     # NAX tile counts keyed by (sliding window, first sequence), so whole
     # batches and prefill subsets are shared only by matching layers.
     nax_tile_work: Any = None
+    # QSA row routing and indexer-key geometry (``impls.qsa.QSAStepPlan``) per
+    # KV group, built by the group's first QSA layer and shared by the rest.
+    qsa_plans: dict[int | None, Any] = field(default_factory=dict)
+    # Each request's id, for per-request records the runtime keeps between
+    # steps (below).
+    request_ids: list[str] | None = None
+    # QSA: per ``(request id, KV group)``, the pages of the request's dense
+    # range whose block keys are stored already.
+    qsa_backfilled: dict[tuple[str, int | None], bytes] | None = None
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every
     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)

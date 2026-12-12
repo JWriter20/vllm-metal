@@ -25,6 +25,7 @@ from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
+from vllm_metal.attention.impls.qsa import is_qsa
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (
     SDPAPagedAttentionWrapper,
@@ -54,6 +55,9 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         self._hybrid_plan = hybrid_plan
         self._dtype = dtype
         self._prefix_caching = prefix_caching
+        # QSA: dense-range pages whose block keys are stored already, per
+        # (request id, KV group).
+        self._qsa_backfilled: dict[tuple[str, int | None], bytes] = {}
         state_family = self._hybrid_plan.family
         if prefix_caching and not state_family.supports_prefix_caching:
             raise NotImplementedError(
@@ -172,13 +176,18 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 )
                 return attn
             if is_sdpa(attn):
-                return SDPAPagedAttentionWrapper(
+                wrapper = SDPAPagedAttentionWrapper(
                     attn,
                     layer_idx,
                     attention_cache,
                     attention_cache.block_size,
                     cache_idx=cache_idx,
                 )
+                # Without indexer keys in the pages, max_model_len fits the
+                # indexer budget and every row attends densely.
+                if is_qsa(attn) and attention_cache.index_raw_caches is not None:
+                    wrapper.bind_qsa()
+                return wrapper
             raise RuntimeError(
                 f"Hybrid patch_model: layer {layer_idx} is an attention layer in "
                 f"the hybrid plan but {type(attn).__name__} is not SDPA."
@@ -278,6 +287,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
             state_block_ids=state_block_ids,
             step_positions=step_positions,
         )
+        ctx.request_ids = req_ids
+        ctx.qsa_backfilled = self._qsa_backfilled
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         self.storage.depend(outputs)
@@ -286,11 +297,14 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def release_requests(self, req_ids: set[str]) -> None:
         self.state_manager.release_requests(req_ids)
+        for key in [k for k in self._qsa_backfilled if k[0] in req_ids]:
+            del self._qsa_backfilled[key]
 
     def materialize_pending_state(self) -> None:
         self.state_manager.materialize_pending_state()
 
     def release_kv_memory(self) -> None:
+        self._qsa_backfilled.clear()
         self.state_manager.discard_pending_state()
         self.storage.release()
 

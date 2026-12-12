@@ -34,6 +34,7 @@ from vllm_metal.attention.caches.turboquant import (
     packed_dim,
     prefill_workspace_bytes,
 )
+from vllm_metal.attention.impls.qsa import qsa_index_key_dim
 from vllm_metal.attention.impls.turboquant_prefill import (
     dtype_head_reason,
     workspace_upper_bound,
@@ -621,8 +622,16 @@ class ModelCachePolicy:
             block_size=block_size,
             num_kv_heads=num_kv_heads,
             head_size=head_dim,
+            head_size_v=head_dim + self._qsa_index_key_dim(),
             dtype=torch_dtype,
         )
+
+    def _qsa_index_key_dim(self) -> int:
+        """Width of the indexer keys QSA keeps behind the values (impls.qsa)."""
+        model_args = self._runner.model_args
+        if not model_args.get("indexer_budget"):
+            return 0
+        return qsa_index_key_dim(model_args, self._runner.model_config.max_model_len)
 
     def _draft_layer_specs(
         self, *, block_size: int, torch_dtype: torch.dtype
