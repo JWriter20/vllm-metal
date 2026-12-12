@@ -136,7 +136,7 @@ if TYPE_CHECKING:
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
-    VLLM_METAL_REQUIRE_KV_BUDGET: bool = False
+    VLLM_METAL_REQUIRE_KV_BUDGET: bool = True
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
@@ -286,10 +286,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # --gpu-memory-utilization (0.92) leaves after the weights, as if the
     # server had the machine to itself. On a Mac that also runs other models
     # or applications, memory they take later is memory the pool already
-    # counted. Set to "1" to refuse to start unless the pool was sized on the
-    # command line (--kv-cache-memory-bytes, --gpu-memory-utilization or
-    # --num-gpu-blocks-override).
-    "VLLM_METAL_REQUIRE_KV_BUDGET": _bool("VLLM_METAL_REQUIRE_KV_BUDGET", False),
+    # counted. Unless set to "0", refuse to start when the pool was not sized
+    # on the command line (--kv-cache-memory-bytes, --gpu-memory-utilization
+    # or --num-gpu-blocks-override). Upstream's default is "0"; this build
+    # shares its machines with other models.
+    "VLLM_METAL_REQUIRE_KV_BUDGET": _bool("VLLM_METAL_REQUIRE_KV_BUDGET", True),
 }
 
 
