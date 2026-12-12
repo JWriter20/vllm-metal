@@ -7,6 +7,7 @@ from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 import pytest
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
@@ -299,7 +300,7 @@ class TestSpecDecodePolicy:
     def test_hybrid_rejects_non_gdn_state_family(self) -> None:
         # The verify-span staging and acceptance rollback live in the GDN
         # state wrapper only; other hybrid families have no rollback.
-        with pytest.raises(NotImplementedError, match="GDN state family only"):
+        with pytest.raises(NotImplementedError, match="GDN and Qwen4 state families only"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
@@ -309,7 +310,7 @@ class TestSpecDecodePolicy:
             )
 
     def test_hybrid_rejects_non_ngram_speculator(self) -> None:
-        with pytest.raises(NotImplementedError, match="ngram method only"):
+        with pytest.raises(NotImplementedError, match=r"ngram \(GDN, Qwen4\) and MTP \(Qwen4\) only"):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
@@ -612,3 +613,102 @@ def test_plain_scheduler_output_without_invalid_token_metadata():
     controller = SpeculativeDecodeController()
     assert controller.active_spec_decode_tokens(output) == {}
     controller.validate_supported(output, [], is_hybrid=False)
+
+
+class TestVerifySampled:
+    """Speculative sampling keeps the plain sampler's distributions."""
+
+    VOCAB_LOGITS = (
+        (2.0, 1.5, 1.2, 0.3, -0.5, 0.9, -2.0, 0.1),
+        (0.4, 2.2, -1.0, 1.9, 0.0, 1.0, 0.7, -0.3),
+    )
+
+    @staticmethod
+    def _target(logits, output_ids, sp) -> np.ndarray:
+        values = np.array(logits, dtype=np.float64)
+        for token in set(output_ids):
+            values[token] -= sp.presence_penalty
+        values /= sp.temperature
+        cutoff = np.sort(values)[-sp.top_k]
+        values = np.where(values >= cutoff, values, -np.inf)
+        probs = np.exp(values - values.max())
+        return probs / probs.sum()
+
+    def test_emitted_tokens_follow_the_target_distribution(self) -> None:
+        sp = SamplingParams(temperature=0.8, top_k=5, presence_penalty=0.5)
+        prompt, output = [1, 2], [0, 3]
+        draft = 1
+        per_call, calls = 400, 15
+        state = SimpleNamespace(
+            sampling_params=sp,
+            token_ids=prompt + output,
+            prompt_len=len(prompt),
+            generated_tokens=len(output),
+        )
+        logits = mx.array([list(self.VOCAB_LOGITS) * per_call], dtype=mx.float32)
+        logits = logits.reshape(1, 2 * per_call, -1)
+        segments = [
+            PagedDecodeSegment(
+                req_id=f"r{i}",
+                input_token_ids=(3, draft),
+                start_row=2 * i,
+                num_query_tokens=2,
+                draft_token_ids=(draft,),
+                cache_start_pos=4,
+                block_ids=((0,),),
+            )
+            for i in range(per_call)
+        ]
+        controller = SpeculativeDecodeController()
+        controller.allow_sampled = True
+        counter = iter(range(10**6))
+        first, second = [], []
+        for _ in range(calls):
+            emitted = controller.verify_sampled(
+                logits,
+                [(segment.req_id, state) for segment in segments],
+                segments,
+                next_native_rng_key=lambda: mx.random.key(next(counter)),
+            )
+            for tokens in emitted:
+                first.append(tokens[0])
+                if tokens[0] == draft:
+                    second.append(tokens[1])
+        p0 = self._target(self.VOCAB_LOGITS[0], output, sp)
+        p1 = self._target(self.VOCAB_LOGITS[1], output + [draft], sp)
+        got0 = np.bincount(first, minlength=8) / len(first)
+        got1 = np.bincount(second, minlength=8) / len(second)
+        # About 3.5 standard errors at these sample sizes.
+        np.testing.assert_allclose(got0, p0, atol=0.03)
+        np.testing.assert_allclose(got1, p1, atol=0.05)
+        assert got0[p0 == 0].sum() == 0 and got1[p1 == 0].sum() == 0
+
+    def test_greedy_rows_keep_only_the_penalized_argmax(self) -> None:
+        sp = SamplingParams(temperature=0.0, presence_penalty=1.0)
+        state = SimpleNamespace(
+            sampling_params=sp, token_ids=[5, 0], prompt_len=1, generated_tokens=1
+        )
+        segment = PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(0, 1, 3),
+            start_row=0,
+            num_query_tokens=3,
+            draft_token_ids=(1, 3),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        logits = mx.array(
+            [[self.VOCAB_LOGITS[0], self.VOCAB_LOGITS[1], self.VOCAB_LOGITS[1]]]
+        )
+        controller = SpeculativeDecodeController()
+        controller.allow_sampled = True
+        emitted = controller.verify_sampled(
+            logits,
+            [("r0", state)],
+            [segment],
+            next_native_rng_key=lambda: mx.random.key(0),
+        )
+        # Row 0: token 0 is penalized (2.0 - 1.0 < 1.5), so draft 1 is kept.
+        # Row 1: argmax is 1, but 1 was just output: 3 (1.9) wins; kept.
+        # Row 2: 1 and 3 are both penalized: 1.2 vs 0.9 vs 1.0 -> token 1.
+        assert emitted == [[1, 3, 1]]

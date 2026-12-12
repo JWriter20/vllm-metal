@@ -1339,11 +1339,19 @@ def _runtime_setup_kwargs(**overrides: object) -> dict:
     return kwargs
 
 
-def test_runtime_rejects_lora_with_speculative_decode() -> None:
-    rt = runtime_mod.MetalLoRARuntime()
-    with pytest.raises(NotImplementedError, match="speculative decode"):
-        rt.setup(**_runtime_setup_kwargs(speculative_decode_enabled=True))
-    assert rt.enabled is False
+def test_paged_lora_routing_counts_verify_rows() -> None:
+    """A request verifying drafts packs one row per draft plus its own."""
+    from types import SimpleNamespace
+
+    from vllm_metal.v1.model_runner import MetalModelRunner
+
+    entries = MetalModelRunner._paged_lora_routing(
+        None,  # type: ignore[arg-type]
+        [("a", SimpleNamespace(lora_id=1)), ("b", SimpleNamespace(lora_id=None))],
+        [SimpleNamespace(lora_id=2, token_ids=[1, 2, 3])],  # type: ignore[list-item]
+        {"a": (5, 6, 7)},
+    )
+    assert entries == [(1, 4), (None, 1), (2, 3)]
 
 
 def test_runtime_stt_disables_lora_without_raising() -> None:
