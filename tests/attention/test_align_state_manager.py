@@ -98,6 +98,29 @@ class TestAlignStateManager:
         assert not cache.has_pending_recurrent_state(0)
         np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
 
+    def test_prefix_caching_materializes_only_block_boundary_steps(self) -> None:
+        cache = _make_cache()
+        manager = AlignStateManager(cache, BLOCK)
+        self._populate(manager, ["a"], [[[3, 6]]], [(0, 2)])
+        manager.materialize_pending_state()
+        cache.set_pending_recurrent_state(
+            0, [3], mx.full((1, 1, 4, 32), 9, dtype=mx.float32)
+        )
+
+        # A decode step inside the block keeps its compact update.
+        self._populate(manager, ["a"], [[[3, 6]]], [(2, 1)])
+        assert not manager.needs_materialize
+        manager.materialize_pending_state()
+        assert cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 0)
+
+        # The step that ends the block leaves a checkpoint to restore from.
+        self._populate(manager, ["a"], [[[3, 6]]], [(3, 1)])
+        assert manager.needs_materialize
+        manager.materialize_pending_state()
+        assert not cache.has_pending_recurrent_state(0)
+        np.testing.assert_array_equal(np.array(cache.recurrent_states[0][3]), 9)
+
     def test_state_motion_flushes_only_intersecting_pending_updates(self) -> None:
         cache = _make_cache()
         for layer, slot, value in [(0, 3, 7), (1, 6, 9)]:
