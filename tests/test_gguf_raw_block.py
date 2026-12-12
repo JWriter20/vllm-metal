@@ -32,6 +32,9 @@ _FAST_QTYPES = (
     GGMLQuantizationType.Q2_K,
     GGMLQuantizationType.Q3_K,
     GGMLQuantizationType.Q6_K,
+    GGMLQuantizationType.IQ3_XXS,
+    GGMLQuantizationType.IQ3_S,
+    GGMLQuantizationType.IQ2_S,
 )
 
 
@@ -357,8 +360,8 @@ def _assert_close_to(out: mx.array, expected: mx.array) -> None:
 )
 def test_gather_matmul_matches_expert_oracle(monkeypatch, qtype, fast_flag, tokens):
     # SwitchGLU's unsorted call: x (B, L, 1, 1, in) routed by indices (B, L, k).
-    # Fast SIMD K-quants switch to dense above 8 assignments/expert; legacy and
-    # IQ raw-block qtypes keep the 2 assignments/expert cutoff even with =1.
+    # Fast SIMD qtypes switch to dense above 8 assignments/expert; legacy
+    # kernels (and IQ2_XS/IQ2_XXS) keep the 2 assignments/expert cutoff.
     monkeypatch.setenv("VLLM_METAL_GGUF_FAST_QMV", fast_flag)
     uses_fast = fast_flag == "1" and qtype in _FAST_QTYPES
     dequantizes = (tokens * 2) > (8 if uses_fast else 2) * _NUM_EXPERTS

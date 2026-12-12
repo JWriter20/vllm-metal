@@ -683,7 +683,17 @@ _FAST_QMV_QTYPES: frozenset[GGMLQuantizationType] = frozenset(
         GGMLQuantizationType.Q2_K,
         GGMLQuantizationType.Q3_K,
         GGMLQuantizationType.Q6_K,
+        GGMLQuantizationType.IQ3_XXS,
+        GGMLQuantizationType.IQ3_S,
+        GGMLQuantizationType.IQ2_S,
     )
+)
+# Lookup tables the SIMD kernels' IQ unpack reads (kIq3xxsGrid and kIqSigns
+# come with the IQ3_XXS header).
+_FAST_IQ_HEADER = (
+    _KERNEL_HEADERS[GGMLQuantizationType.IQ3_XXS]
+    + _KERNEL_HEADERS[GGMLQuantizationType.IQ3_S]
+    + _KERNEL_HEADERS[GGMLQuantizationType.IQ2_S]
 )
 
 
@@ -695,18 +705,21 @@ def _fast_kernels() -> tuple[Any, Any, Any]:
         input_names=["blocks"],
         output_names=["out"],
         source=f"#define GGUF_KERNEL_MODE 0\n{raw}\n#undef GGUF_KERNEL_MODE\n",
+        header=_FAST_IQ_HEADER,
     )
     qmv = mx.fast.metal_kernel(
         name="gguf_raw_simd_qmv",
         input_names=["blocks", "x"],
         output_names=["y"],
         source=f"#define GGUF_KERNEL_MODE 1\n{raw}\n#undef GGUF_KERNEL_MODE\n",
+        header=_FAST_IQ_HEADER,
     )
     gather_qmv = mx.fast.metal_kernel(
         name="gguf_raw_simd_gather_qmv",
         input_names=["blocks", "x", "idx"],
         output_names=["y"],
         source=f"#define GGUF_KERNEL_MODE 2\n{raw}\n#undef GGUF_KERNEL_MODE\n",
+        header=_FAST_IQ_HEADER,
     )
     return dequant, qmv, gather_qmv
 
