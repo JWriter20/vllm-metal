@@ -137,6 +137,66 @@ class PunicaWrapperMLX:
             y, x, lora_a_stacked, lora_b_stacked, scale, lora_ranks, embedding=False
         )
 
+    def lora_delta(
+        self,
+        x: mx.array,
+        lora_a_stacked: mx.array,
+        lora_b_stacked: mx.array,
+        lora_ranks: list[int],
+    ) -> mx.array | None:
+        """The step's adapter delta for every row of ``x``, or None if no row has one.
+
+        Rows without an adapter get zeros. For kernels that add the delta to a
+        base output they compute themselves.
+        """
+        if self._no_lora:
+            return None
+        rows = int(x.shape[0])
+        if rows != self._num_tokens:
+            raise ValueError(
+                "LoRA routing row count mismatch: "
+                f"metadata={self._num_tokens}, x={rows}"
+            )
+        if x.dtype != lora_a_stacked.dtype:
+            x = x.astype(lora_a_stacked.dtype)
+        out = int(lora_b_stacked.shape[1])
+
+        def delta(slot: int, x_rows: mx.array) -> mx.array:
+            rank = lora_ranks[slot]
+            shrunk = mx.matmul(x_rows, lora_a_stacked[slot, :rank].T)
+            return mx.matmul(shrunk, lora_b_stacked[slot, :, :rank].T)
+
+        if self._contiguous_runs:
+            pieces: list[mx.array | int] = []
+            for slot, start, end in self._contiguous_runs:
+                if slot is None or not lora_ranks[slot]:
+                    pieces.append(end - start)
+                else:
+                    pieces.append(delta(slot, x[start:end]))
+            if all(isinstance(p, int) for p in pieces):
+                return None
+            if len(pieces) == 1:
+                return pieces[0]
+            return mx.concatenate(
+                [
+                    mx.zeros((p, out), lora_b_stacked.dtype)
+                    if isinstance(p, int)
+                    else p
+                    for p in pieces
+                ],
+                axis=0,
+            )
+        output = None
+        for slot, token_indices in self._token_indices_by_slot:
+            if not lora_ranks[slot]:
+                continue
+            if output is None:
+                output = mx.zeros((rows, out), lora_b_stacked.dtype)
+            output = output.at[token_indices].add(
+                delta(slot, mx.take(x, token_indices, axis=0))
+            )
+        return output
+
     def add_lora_embedding(
         self,
         y: mx.array,

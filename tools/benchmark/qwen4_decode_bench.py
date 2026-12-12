@@ -65,12 +65,59 @@ def count_nodes(arrays: list[mx.array]) -> collections.Counter:
     return counts
 
 
+# The production adapters' targets: every projection of layers 24-39,
+# attention, GDN and the shared expert.
+_ADAPTER_TARGETS = re.compile(r"layers\.(2[4-9]|3[0-9])\..*proj")
+
+
+def add_random_adapter(model, rank: int):
+    """Wrap the production adapters' target linears with one random adapter.
+
+    Every token of every step uses it, as on an adapter-only server.
+    """
+    import mlx.nn as nn
+
+    from vllm_metal.v1.lora import MLXQuantizedLinearWithLoRA
+    from vllm_metal.v1.lora.punica_wrapper import PunicaWrapperMLX
+
+    punica = PunicaWrapperMLX(max_num_batched_tokens=8192, max_batches=256, max_loras=4)
+    mx.random.seed(7)
+    wrapped = 0
+    for path, module in list(model.named_modules()):
+        for name, child in list(module.children().items()):
+            if not isinstance(child, nn.QuantizedLinear):
+                continue
+            if not _ADAPTER_TARGETS.search(f"{path}.{name}"):
+                continue
+            lora = MLXQuantizedLinearWithLoRA(child, 4, rank, mx.bfloat16)
+            lora.set_mapping(punica)
+            lora.set_lora(
+                0,
+                0.02 * mx.random.normal((rank, lora.input_size)),
+                0.02 * mx.random.normal((lora.output_size, rank)),
+            )
+            module[name] = lora
+            wrapped += 1
+    print(f"random rank-{rank} adapter on {wrapped} linears")
+    return punica
+
+
 class Harness:
-    def __init__(self, model_path: str, *, num_blocks: int, block_size: int) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        *,
+        num_blocks: int,
+        block_size: int,
+        lora_rank: int = 0,
+    ) -> None:
         from mlx_vlm import load
 
         model, _ = load(model_path)
         self.lm = model.language_model
+        self.punica = None
+        if lora_rank:
+            self.punica = add_random_adapter(self.lm.model, lora_rank)
         args = self.lm.args
         self.num_layers = len(self.lm.model.layers)
         self.block_size = block_size
@@ -176,6 +223,14 @@ class Harness:
                 (req["offset"], n) for req, n in zip(requests, counts, strict=True)
             ],
         )
+        if self.punica is not None:
+            from vllm_metal.v1.lora import LoRAMapping
+
+            mapping = [1] * sum(counts)
+            self.punica.update_metadata(
+                LoRAMapping(index_mapping=mapping, prompt_mapping=mapping),
+                lora_index_to_id=[1, None, None, None],
+            )
         set_context(ctx)
         try:
             t0 = time.perf_counter()
@@ -300,13 +355,25 @@ def main() -> None:
     parser.add_argument("--memory-limit-gb", type=int, default=120)
     parser.add_argument("--show-nodes", action="store_true")
     parser.add_argument("--moe-fused-max-rows", type=int, default=None)
+    parser.add_argument(
+        "--lora-rank",
+        type=int,
+        default=0,
+        help="wrap the production adapter targets with a random adapter",
+    )
+    parser.add_argument(
+        "--profile", action="store_true", help="cProfile the decode steps' Python"
+    )
     args = parser.parse_args()
 
     mx.set_memory_limit(args.memory_limit_gb << 30)
     if args.moe_fused_max_rows is not None:
         qwen4_fast._MOE_FUSED_MAX_ROWS = args.moe_fused_max_rows
     harness = Harness(
-        args.model, num_blocks=args.num_blocks, block_size=args.block_size
+        args.model,
+        num_blocks=args.num_blocks,
+        block_size=args.block_size,
+        lora_rank=args.lora_rank,
     )
     rng = np.random.default_rng(0)
     vocab = harness.lm.args.vocab_size
@@ -316,7 +383,16 @@ def main() -> None:
     for rows in args.rows:
         results = {}
         for fast in modes:
+            if args.profile:
+                import cProfile
+                import pstats
+
+                profile = cProfile.Profile()
+                profile.enable()
             results[fast] = run_decode(harness, prompt, rows, args.steps, fast=fast)
+            if args.profile:
+                profile.disable()
+                pstats.Stats(profile).sort_stats("tottime").print_stats(28)
             r = results[fast]
             print(
                 f"rows={rows} fast={int(fast)}: step min {r['min'] * 1e3:.2f} ms "

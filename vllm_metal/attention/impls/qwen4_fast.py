@@ -369,9 +369,10 @@ _SHARED_ACT = """
         out[k] = simd_sum(float(ws[gi]) * sq[k] + float(wb[gi]) * sx);
     }
     if (t < 2) {
-        float g = float(T(out[t]));
+        float g = float(GU_DELTA(T(out[t]), b * 2 * I + 2 * blk + t));
         T a = T(g * float(T(q4_sig(g))));
-        act[b * I + 2 * blk + t] = T(float(a) * float(T(out[2 + t])));
+        T u = GU_DELTA(T(out[2 + t]), b * 2 * I + I + 2 * blk + t);
+        act[b * I + 2 * blk + t] = T(float(a) * float(u));
     }
 """
 
@@ -487,7 +488,8 @@ _MOE_OUT = """
     if (t < 4 * C) {
         uint c = c0 + ch_mine;
         uint g = t % C;
-        T sh = T(float(T(q4_sig(float(sg[b])))) * float(T(shared)));
+        T sd = DOWN_DELTA(T(shared), b * H + c);
+        T sh = T(float(T(q4_sig(float(sg[b])))) * float(sd));
         T branch = T(s + float(sh));
         T gate = T(2.0f * float(T(q4_sig(float(T(float(inj[b * C + g]) / float(C)))))));
         T prod = T(float(branch) * float(gate));
@@ -533,6 +535,7 @@ class _MergedLinear:
         for base in bases:
             bounds.append(bounds[-1] + base.scales.shape[0])
         self.bounds = tuple(bounds)
+        self.lora = _MergedLoRA(modules, self.bounds)
 
     def stale(self, *modules: Any) -> bool:
         return self.sources != tuple(id(_base(m).weight) for m in modules)
@@ -571,19 +574,66 @@ def _lora_parts(modules: tuple[Any, ...]) -> bool:
     return False
 
 
-def _with_lora(
-    merged: _MergedLinear, modules: tuple[Any, ...], x: mx.array, y: mx.array
-) -> mx.array:
-    """Add each wrapped linear's adapter delta on its slice of ``y``."""
-    parts = []
-    for module, start, end in zip(
-        modules, merged.bounds[:-1], merged.bounds[1:], strict=True
-    ):
-        part = y[..., start:end]
-        if isinstance(module, _LoRALinearBase):
-            part = module.add_lora(x, part)
-        parts.append(part)
-    return mx.concatenate(parts, axis=-1)
+class _MergedLoRA:
+    """Adapter weights of several linears over one input, stacked per slot.
+
+    Slot ``s`` holds each wrapped module's first ``rank`` rows of A one after
+    another, and B block-diagonally at the module's output columns, so one
+    shrink and one expand matmul give the delta of the whole merged output.
+    Rebuilt when any module's slots change.
+    """
+
+    def __init__(self, modules: tuple[Any, ...], bounds: tuple[int, ...]) -> None:
+        self.parts = tuple(
+            (module, start, end)
+            for module, start, end in zip(modules, bounds[:-1], bounds[1:], strict=True)
+            if isinstance(module, _LoRALinearBase)
+        )
+        self.out = bounds[-1]
+        self.key: tuple[int, ...] | None = None
+
+    def _build(self) -> None:
+        first = self.parts[0][0]
+        slots, _, width = first.lora_a_stacked.shape
+        dtype = first.lora_a_stacked.dtype
+        total = sum(module.max_lora_rank for module, _, _ in self.parts)
+        a = mx.zeros((slots, total, width), dtype)
+        b = mx.zeros((slots, self.out, total), dtype)
+        ranks = [0] * slots
+        for slot in range(slots):
+            used = 0
+            for module, start, end in self.parts:
+                rank = module._lora_ranks[slot]
+                if rank:
+                    a[slot, used : used + rank] = module.lora_a_stacked[slot, :rank]
+                    b[slot, start:end, used : used + rank] = module.lora_b_stacked[
+                        slot, :, :rank
+                    ]
+                    used += rank
+            ranks[slot] = used
+        mx.eval(a, b)
+        self.a, self.b, self.ranks = a, b, ranks
+
+    def delta(self, x: mx.array) -> mx.array | None:
+        """The step's delta for the merged output of ``x`` (rows, in), or None."""
+        if not self.parts:
+            return None
+        wrapper = self.parts[0][0].punica_wrapper
+        if wrapper is None or wrapper.no_lora:
+            return None
+        key = tuple(module._lora_version for module, _, _ in self.parts)
+        if key != self.key:
+            self._build()
+            self.key = key
+        return wrapper.lora_delta(x, self.a, self.b, self.ranks)
+
+
+def _with_lora(lora: _MergedLoRA, x: mx.array, y: mx.array) -> mx.array:
+    """``y``, the merged base output for ``x``, plus the step's adapter delta."""
+    delta = lora.delta(x.reshape(-1, x.shape[-1]))
+    if delta is None:
+        return y
+    return y + delta.astype(y.dtype).reshape(y.shape)
 
 
 def _residual_linears(module: Any) -> tuple[Any, ...]:
@@ -643,7 +693,7 @@ class _GatedResidual:
         )[0]
         projected = self.merged(normed)
         if lora:
-            projected = _with_lora(self.merged, linears, normed, projected)
+            projected = _with_lora(self.merged.lora, normed, projected)
         up = self.module.input_mix_weight_up(self.activate(projected[..., : self.rank]))
         mixed = self.mix(
             inputs=[up, normed],
@@ -870,36 +920,69 @@ class _MoE:
                 + f"const uint I = {self.inter}; const uint GS = {egs};"
                 + _EXPERT_ACT,
             )
-            self.shared_act = _kernel(
-                f"q4_shared_act_{h}_{self.shared_inter}_{gs}_{ggs}",
-                ["x", "w", "ws", "wb", "gw", "gs", "gb"],
-                ["act", "sg"],
+            shared_consts = (
                 consts + f"const uint I = {self.shared_inter}; const uint GS = {gs}; "
-                f"const uint GGS = {ggs};" + _SHARED_ACT,
+                f"const uint GGS = {ggs};"
             )
-            self.moe_out = _kernel(
-                f"q4_moe_out_{k}_{c}_{h}_{self.inter}_{dgs}_{self.shared_inter}"
-                f"_{down.group_size}",
-                [
-                    "eact",
-                    "inds",
-                    "dw",
-                    "ds",
-                    "db",
-                    "picked",
-                    "sact",
-                    "w",
-                    "ws",
-                    "wb",
-                    "sg",
-                    "x",
-                    "inj",
-                ],
-                ["o"],
+            out_consts = (
                 consts + f"const uint I = {self.inter}; const uint DGS = {dgs}; "
                 f"const uint SI = {self.shared_inter}; "
-                f"const uint GS = {down.group_size};" + _MOE_OUT,
+                f"const uint GS = {down.group_size};"
             )
+            out_inputs = [
+                "eact",
+                "inds",
+                "dw",
+                "ds",
+                "db",
+                "picked",
+                "sact",
+                "w",
+                "ws",
+                "wb",
+                "sg",
+                "x",
+                "inj",
+            ]
+            out_tag = (
+                f"{k}_{c}_{h}_{self.inter}_{dgs}_{self.shared_inter}_{down.group_size}"
+            )
+            # Index 0: no adapter delta. Index 1: the shared expert's adapter
+            # deltas come in as inputs and are added where the reference adds
+            # them, to the rounded base outputs of gate/up and of down.
+            self.shared_act = [
+                _kernel(
+                    f"q4_shared_act_{h}_{self.shared_inter}_{gs}_{ggs}",
+                    ["x", "w", "ws", "wb", "gw", "gs", "gb"],
+                    ["act", "sg"],
+                    shared_consts + "\n#define GU_DELTA(v, i) (v)\n" + _SHARED_ACT,
+                ),
+                _kernel(
+                    f"q4_shared_act_lora_{h}_{self.shared_inter}_{gs}_{ggs}",
+                    ["x", "w", "ws", "wb", "gw", "gs", "gb", "dgu"],
+                    ["act", "sg"],
+                    shared_consts
+                    + "\n#define GU_DELTA(v, i) T(float(v) + float(dgu[i]))\n"
+                    + _SHARED_ACT,
+                ),
+            ]
+            self.moe_out = [
+                _kernel(
+                    f"q4_moe_out_{out_tag}",
+                    out_inputs,
+                    ["o"],
+                    out_consts + "\n#define DOWN_DELTA(v, i) (v)\n" + _MOE_OUT,
+                ),
+                _kernel(
+                    f"q4_moe_out_lora_{out_tag}",
+                    [*out_inputs, "dd"],
+                    ["o"],
+                    out_consts
+                    + "\n#define DOWN_DELTA(v, i) T(float(v) + float(dd[i]))\n"
+                    + _MOE_OUT,
+                ),
+            ]
+            self.down_lora = _MergedLoRA((shared.down_proj,), (0, down.scales.shape[0]))
 
     @staticmethod
     def supported(module: Any) -> bool:
@@ -976,14 +1059,7 @@ class _MoE:
             self.fused
             and rows <= _MOE_FUSED_MAX_ROWS
             and _base(module.gate).weight.dtype == dtype
-            and not _lora_parts(
-                (
-                    *shared_modules,
-                    shared_expert.down_proj,
-                    module.gate,
-                    module.shared_expert_gate,
-                )
-            )
+            and not _lora_parts((module.gate, module.shared_expert_gate))
         )
         if fused:
             logits = self.router(
@@ -1025,7 +1101,10 @@ class _MoE:
             )[0]
             merged = self.shared_gate_up
             sgate = _base(module.shared_expert_gate)
-            shared_act, shared_gate = self.shared_act(
+            x2 = x.reshape(rows, -1)
+            gate_up_delta = merged.lora.delta(x2)
+            extra = [] if gate_up_delta is None else [gate_up_delta.astype(dtype)]
+            shared_act, shared_gate = self.shared_act[bool(extra)](
                 inputs=[
                     x,
                     merged.weight,
@@ -1034,6 +1113,7 @@ class _MoE:
                     sgate.weight,
                     sgate.scales,
                     sgate.biases,
+                    *extra,
                 ],
                 template=template,
                 grid=(32, rows * (self.shared_inter // 2 + 1), 1),
@@ -1042,7 +1122,9 @@ class _MoE:
                 output_dtypes=[dtype, dtype],
             )
             shared_down = _base(shared_expert.down_proj)
-            return self.moe_out(
+            down_delta = self.down_lora.delta(shared_act)
+            extra = [] if down_delta is None else [down_delta.astype(dtype)]
+            return self.moe_out[bool(extra)](
                 inputs=[
                     expert_act,
                     inds,
@@ -1057,6 +1139,7 @@ class _MoE:
                     shared_gate,
                     hyper,
                     inj,
+                    *extra,
                 ],
                 template=template,
                 grid=(32, rows * self.hidden // 4, 1),
@@ -1072,9 +1155,7 @@ class _MoE:
         routed = switch.down_proj(activated, inds)
         shared_gate_up = self.shared_gate_up(x)
         if _lora_parts(shared_modules):
-            shared_gate_up = _with_lora(
-                self.shared_gate_up, shared_modules, x, shared_gate_up
-            )
+            shared_gate_up = _with_lora(self.shared_gate_up.lora, x, shared_gate_up)
         shared = shared_expert.down_proj(
             self.shared_swiglu(
                 inputs=[shared_gate_up],
@@ -1175,7 +1256,7 @@ def gdn_decode(wrapper: Any, x: mx.array, ctx: Any) -> mx.array | None:
     hk, hv, dk, dv, kd, vd, conv, width = plan.dims
     projected = plan.merged(x)
     if _lora_parts(modules):
-        projected = _with_lora(plan.merged, modules, x, projected)
+        projected = _with_lora(plan.merged.lora, x, projected)
     state_cache, cache_idx = wrapper._gdn_state_cache, wrapper._gdn_cache_idx
     conv_out = wrapper._gdn_lazy.try_conv_decode(
         projected[..., :conv], inner, state_cache, cache_idx, state.slot_ids

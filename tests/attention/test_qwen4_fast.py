@@ -229,7 +229,9 @@ def _use_adapters(punica: PunicaWrapperMLX, rows: tuple[int, ...]) -> None:
     ("rows", "residual_fused", "moe_fused"),
     [
         ((0, 0, 0), True, True),
-        ((ADAPTER_SHARED_EXPERT, 0, ADAPTER_SHARED_EXPERT), True, False),
+        ((ADAPTER_SHARED_EXPERT, 0, ADAPTER_SHARED_EXPERT), True, True),
+        ((ADAPTER_SHARED_EXPERT, ADAPTER_SHARED_EXPERT, 0), True, True),
+        ((ADAPTER_SHARED_EXPERT,), True, True),
         (
             (ADAPTER_EVERYWHERE, 0, ADAPTER_SHARED_EXPERT, ADAPTER_EVERYWHERE),
             False,
@@ -240,8 +242,10 @@ def _use_adapters(punica: PunicaWrapperMLX, rows: tuple[int, ...]) -> None:
 )
 def test_blocks_add_each_rows_adapter(rows, residual_fused, moe_fused) -> None:
     """Rows of one step may use different adapters or none: a block leaves
-    its fused tier exactly when one of the step's adapters has weights on it,
-    and either way matches the wrapped reference modules."""
+    its fused tier exactly when one of the step's adapters has weights on a
+    matrix its kernels cannot add a delta to, and either way matches the
+    wrapped reference modules. The MoE kernels take the shared expert's
+    deltas; an adapter on the router sends the block to MLX's matmuls."""
     layer = _small_quantized_model().language_model.model.layers[0]
     punica = _wrap_with_adapters(layer)
     _use_adapters(punica, rows)
@@ -259,7 +263,13 @@ def test_blocks_add_each_rows_adapter(rows, residual_fused, moe_fused) -> None:
         residual_fused
     )
     shared = layer.mlp.shared_expert
-    assert qwen4_fast._lora_parts((shared.gate_proj, shared.down_proj)) != moe_fused
+    assert qwen4_fast._lora_parts((shared.gate_proj, shared.down_proj)) != (
+        rows == (0, 0, 0)
+    )
+    assert (
+        qwen4_fast._lora_parts((layer.mlp.gate, layer.mlp.shared_expert_gate))
+        != moe_fused
+    )
     want_mixed, _, want_gate = module(hyper)
     mixed, got_inj = residual(hyper)
     _assert_close(mixed, want_mixed, steps=2)

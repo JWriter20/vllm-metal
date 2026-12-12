@@ -73,6 +73,8 @@ class _LoRASlots(nn.Module):
         self.lora_b_stacked = mx.zeros((slots, output_size, max_lora_rank), dtype)
         # MLX tracks lists assigned through Module.__setattr__; ranks are metadata.
         object.__setattr__(self, "_lora_ranks", [0] * slots)
+        # Bumped whenever a slot's weights change, for caches derived from them.
+        object.__setattr__(self, "_lora_version", 0)
 
     @property
     def weight(self) -> mx.array:
@@ -123,11 +125,13 @@ class _LoRASlots(nn.Module):
     ) -> None:
         self.lora_a_stacked[slot], self.lora_b_stacked[slot] = lora_a, lora_b
         self._lora_ranks[slot] = rank
+        object.__setattr__(self, "_lora_version", self._lora_version + 1)
 
     def reset_lora(self, slot: int) -> None:
         self.lora_a_stacked[slot] = mx.zeros_like(self.lora_a_stacked[slot])
         self.lora_b_stacked[slot] = mx.zeros_like(self.lora_b_stacked[slot])
         self._lora_ranks[slot] = 0
+        object.__setattr__(self, "_lora_version", self._lora_version + 1)
 
 
 class _LoRALinearBase(_LoRASlots):
