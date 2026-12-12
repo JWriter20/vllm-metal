@@ -608,6 +608,27 @@ def test_explicit_cache_budget_does_not_subtract_offload_host_pool(
     assert config.kv_connector_extra_config["cpu_bytes_to_use"] == expected_pool
 
 
+@pytest.mark.parametrize(
+    "sized_by,value",
+    [
+        (None, None),
+        ("kv_cache_memory_bytes", 2 * _GB),
+        ("gpu_memory_utilization", 0.5),
+        ("num_gpu_blocks_override", 64),
+    ],
+)
+def test_required_kv_budget_refuses_only_automatic_sizing(monkeypatch, sized_by, value):
+    # Automatic sizing plans as if the server had the machine to itself.
+    monkeypatch.setenv("VLLM_METAL_REQUIRE_KV_BUDGET", "1")
+    planner = _planner(None)
+    if sized_by is None:
+        with pytest.raises(ValueError, match="--kv-cache-memory-bytes"):
+            planner.determine_available_memory()
+        return
+    setattr(planner._worker.cache_config, sized_by, value)
+    assert planner.determine_available_memory() > 0
+
+
 def test_block_override_cannot_bypass_explicit_budget_probe(monkeypatch):
     planner = _planner(None)
     planner._worker.cache_config.kv_cache_memory_bytes = 3 * _GB

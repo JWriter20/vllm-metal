@@ -27,6 +27,7 @@ vllm-metal validates these variables when the engine configuration is created an
 | `VLLM_METAL_SPEC_VERIFY_WINDOW` | `0` | Enable spec-decode verification window mode ([issue #465](https://github.com/vllm-project/vllm-metal/issues/465)): the K+1 verification rows share each KV block load instead of re-reading the context per row. Off by default; non-hybrid verify windows keep the expanded per-token layout. Outputs are bitwise identical either way; the win is chip- and shape-dependent (measured up to +40% e2e at concurrency 16-32 with 8k contexts on M2/M3 Ultra, and regressions single-stream on M4 Pro and at concurrency 32 on M2 Max). Non-hybrid MLA models and head sizes above 256 use the expanded layout. Hybrid GDN targets force window mode when speculative decoding is configured (their state scan needs one segment per request); hybrid speculation with head sizes above 256 or non-GDN state families is rejected. The same opt-in also merges the `draft_model` proposer's small committed-token ingest into one window per request (head sizes above 256 keep the expanded layout there too); single-stream TPOT is within run-to-run noise of the expanded ingest (0.6B pair, 8k prefix, M4 Pro), and generated tokens are identical. With speculative decoding on, the engine logs at startup which layout the verify windows and the draft model's committed-token ingest use, and why. |
 | `VLLM_METAL_SPEC_INGEST_CHUNK` | `1024` | Maximum number of cold draft-model KV-ingest tokens processed per forward ([issue #482](https://github.com/vllm-project/vllm-metal/issues/482)). Chunking bounds each dispatch stall and the peak logits allocation; a multiple of the KV block size is recommended. Set to `0` to restore single-forward ingest; a non-integer or negative value fails the startup. |
 | `VLLM_METAL_VISIBLE_DEVICES` | — | Set automatically by the Ray executor per worker (the device-control var); not user-configurable. See [Distributed](distributed.md). |
+| `VLLM_METAL_REQUIRE_KV_BUDGET` | `0` | Refuse to start with automatic KV cache sizing, which plans as if the server had the machine to itself. With `1`, startup needs `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or `--num-gpu-blocks-override`. See [KV Cache Memory Settings](#kv-cache-memory-settings). |
 | `VLLM_METAL_RING_BASE_PORT` | `32323` | Base TCP port for the MLX ring data plane under pipeline parallelism, in the user-port range `[1024, 65535]`; stage *r* binds `base + r` (so the default is `32323`/`32324` for two stages). Set the **same** value on every node to move the ring off a busy port — e.g. when an `mlx.launch` job, a restart still in `TIME_WAIT`, or another PP job holds the default. See [Distributed](distributed.md#pipeline-parallelism). |
 
 ## MLX Command-Buffer Defaults
@@ -176,3 +177,9 @@ against the machine at startup:
 The test covers a sample, so leave headroom even when no warning appears. Set
 `VLLM_METAL_KV_COMMIT_PROBE=0` to skip the test and keep the planned pool
 size.
+
+Automatic sizing counts memory that is free at startup; it cannot know what
+other processes will take later. On a machine that also runs other models or
+applications, set `VLLM_METAL_REQUIRE_KV_BUDGET=1`: the server then refuses to
+start unless `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
+`--num-gpu-blocks-override` was given.
