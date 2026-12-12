@@ -190,6 +190,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 # indexer budget and every row attends densely.
                 if is_qsa(attn) and attention_cache.index_raw_caches is not None:
                     wrapper.bind_qsa()
+                    self.needs_prompt_positions = True
                 return wrapper
             raise RuntimeError(
                 f"Hybrid patch_model: layer {layer_idx} is an attention layer in "

@@ -119,6 +119,29 @@ def _coords(table: np.ndarray, positions: np.ndarray, block_size: int) -> np.nda
     return np.stack([table[positions // block_size], positions % block_size])
 
 
+def _token_positions(
+    ctx: PagedAttentionContext, req: int, tokens: np.ndarray
+) -> np.ndarray:
+    """``(3, n)`` rotary positions of ``tokens`` (indices into request ``req``).
+
+    A text request's token ``i`` sits at position ``i`` on every axis. A
+    multimodal request supplies its prompt's positions and the shift of
+    everything generated after it (``ctx.request_positions``).
+    """
+    entry = ctx.request_positions[req] if ctx.request_positions is not None else None
+    if entry is None:
+        return np.broadcast_to(tokens[None, :], (3, tokens.size))
+    prompt, delta = entry
+    inside = tokens < prompt.shape[1]
+    out = np.broadcast_to((tokens + delta)[None, :], (3, tokens.size)).copy()
+    out[:, inside] = prompt[:, tokens[inside]]
+    return out
+
+
+def _mx_positions(parts: list[np.ndarray]) -> mx.array:
+    return mx.array(np.concatenate(parts, axis=1), dtype=mx.int32)[:, None, :]
+
+
 def _mx_coords(coords: np.ndarray) -> tuple[mx.array, mx.array]:
     return mx.array(coords[0], dtype=mx.int32), mx.array(coords[1], dtype=mx.int32)
 
@@ -135,11 +158,13 @@ def build_step_plan(
     cu = ctx.cu_seqlens
     assert cu is not None
     if ctx.segment_positions is not None and any(
-        p is not None for p in ctx.segment_positions
+        p is not None
+        and (ctx.request_positions is None or ctx.request_positions[i] is None)
+        for i, p in enumerate(ctx.segment_positions)
     ):
         raise NotImplementedError(
-            "QSA indexer keys need text positions; multimodal segments are "
-            "not supported."
+            "QSA indexer keys need each multimodal request's prompt positions "
+            "(ctx.request_positions)."
         )
     num_rows = cu[-1]
     tables = [np.asarray(t, dtype=np.int64) for t in raw_block_tables]
@@ -148,6 +173,7 @@ def build_step_plan(
 
     sparse_rows: list[np.ndarray] = []
     sparse_pos: list[np.ndarray] = []
+    sparse_rope: list[np.ndarray] = []
     sparse_req: list[tuple[int, int, int]] = []  # (request, rows, context)
     dense_rows: list[np.ndarray] = []
     dense_req: list[int] = []
@@ -165,6 +191,7 @@ def build_step_plan(
         if num_dense < n:
             sparse_rows.append(np.arange(start + num_dense, end))
             sparse_pos.append(np.arange(offset + num_dense, offset + n))
+            sparse_rope.append(_token_positions(ctx, req, sparse_pos[-1]))
             sparse_req.append((req, n - num_dense, offset + n))
     if not sparse_rows:
         return plan
@@ -172,8 +199,7 @@ def build_step_plan(
     rows = np.concatenate(sparse_rows)
     positions = np.concatenate(sparse_pos)
     plan.sparse_rows = mx.array(rows, dtype=mx.int32)
-    flat = mx.array(positions, dtype=mx.int32)
-    plan.sparse_positions = mx.broadcast_to(flat[None, None, :], (3, 1, flat.size))
+    plan.sparse_positions = _mx_positions(sparse_rope)
     max_pages = max(len(tables[req]) for req, _, _ in sparse_req)
     kernel_tables = np.zeros((len(sparse_req), max_pages), dtype=np.int32)
     row_request = np.empty(rows.size, dtype=np.int32)
@@ -213,16 +239,13 @@ def build_step_plan(
             backfill_coords.append(
                 _coords(table, np.arange(num_blocks * ratio), block_size)
             )
-            backfill_blocks.append(starts)
+            backfill_blocks.append(_token_positions(ctx, req, starts))
             page, row = _coords(table, starts + ratio - 1, block_size)
             backfill_slots.append(page * block_size + row)
     plan.sparse_requests = tuple(requests)
     if backfill_coords:
         plan.backfill_coords = _mx_coords(np.concatenate(backfill_coords, axis=1))
-        starts = mx.array(np.concatenate(backfill_blocks), dtype=mx.int32)
-        plan.backfill_positions = mx.broadcast_to(
-            starts[None, None, :], (3, 1, starts.size)
-        )
+        plan.backfill_positions = _mx_positions(backfill_blocks)
         plan.backfill_slots = mx.array(np.concatenate(backfill_slots), dtype=mx.int64)
     plan.max_blocks = max(context for _, _, context in sparse_req) // ratio
     plan.kernel_tables = mx.array(kernel_tables)
@@ -291,7 +314,7 @@ def _index_update_plan(
                 pending_seen + positions - (offset - pending),
             )
         )
-        block_pos.append(positions[:, 0])
+        block_pos.append(_token_positions(ctx, req, positions[:, 0]))
         row_source[start + positions[:, -1] - offset] = blocks_seen + np.arange(
             last_block - first_block
         )
@@ -302,13 +325,12 @@ def _index_update_plan(
             )
             pending_seen += pending
     row_source[row_source < 0] = blocks_seen  # the appended zero row
-    flat_pos = mx.array(np.concatenate(block_pos), dtype=mx.int32)
     return QSAStepPlan(
         pending_coords=(
             _mx_coords(np.concatenate(pending_slots, axis=1)) if pending_slots else None
         ),
         block_gather=mx.array(np.concatenate(gather)),
-        block_positions=mx.broadcast_to(flat_pos[None, None, :], (3, 1, flat_pos.size)),
+        block_positions=_mx_positions(block_pos),
         block_row_source=mx.array(row_source),
     )
 

@@ -508,14 +508,42 @@ class TestQSAPaged:
     """
 
     @staticmethod
-    def _run(runtime, reference_lm, paged_lm, tokens, steps, kv_blocks, state_rows):
+    def _run(
+        runtime,
+        reference_lm,
+        paged_lm,
+        tokens,
+        steps,
+        kv_blocks,
+        state_rows,
+        prompt_positions=None,
+    ):
         """Logits of mlx-vlm and of the paged runtime, per request and step.
+
+        ``prompt_positions`` maps a multimodal request to its ``(positions
+        (3, prompt_len), delta)``; the runner's multimodal forward hands those
+        to the model and to the paged context.
 
         ``steps`` are ``(requests, token counts, decode requests)``; a request
         first seen with a block table that another request filled starts at the
         length of that shared prefix (``state_rows`` holds its checkpoint).
         """
         num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        prompt_positions = prompt_positions or {}
+
+        def rope_positions(req, start, n):
+            idx = np.arange(start, start + n)
+            if req not in prompt_positions:
+                return np.broadcast_to(idx, (3, n))
+            prompt, delta = prompt_positions[req]
+            out = np.broadcast_to(idx + delta, (3, n)).copy()
+            inside = idx < prompt.shape[1]
+            out[:, inside] = prompt[:, idx[inside]]
+            return out
+
+        def position_ids(req, start, n):
+            return mx.array(rope_positions(req, start, n)[:, None, :], dtype=mx.int32)
+
         starts = {req: start for req, (start, _) in tokens.items()}
         offsets = dict(starts)
         reference_caches = {}
@@ -528,7 +556,9 @@ class TestQSAPaged:
                     reference_caches[req] = reference_lm.make_cache()
                     if starts[req]:
                         reference_lm.model(
-                            mx.array([ids[: starts[req]]]), cache=reference_caches[req]
+                            mx.array([ids[: starts[req]]]),
+                            cache=reference_caches[req],
+                            position_ids=position_ids(req, 0, starts[req]),
                         )
                 start = reference_offsets[req]
                 reference_offsets[req] += n
@@ -538,6 +568,7 @@ class TestQSAPaged:
                             reference_lm.model(
                                 mx.array([ids[start : start + n]]),
                                 cache=reference_caches[req],
+                                position_ids=position_ids(req, start, n),
                             )
                         )
                     )
@@ -590,12 +621,30 @@ class TestQSAPaged:
                     for req, n in zip(step_requests, counts, strict=True)
                 ],
             )
+            packed_positions = None
+            if prompt_positions:
+                # As the runner's multimodal forward does for the whole step.
+                per_request = [
+                    position_ids(req, offsets[req], n)
+                    for req, n in zip(step_requests, counts, strict=True)
+                ]
+                ctx.segment_positions = [
+                    pos if req in prompt_positions else None
+                    for req, pos in zip(step_requests, per_request, strict=True)
+                ]
+                ctx.request_positions = [
+                    prompt_positions.get(req) for req in step_requests
+                ]
+                packed_positions = mx.concatenate(per_request, axis=2)
             set_context(ctx)
             try:
                 input_ids = mx.array([[t for segment in segments for t in segment]])
-                # The runner feeds a decode-only step as one row per request.
-                batch_rows = runtime.decode_rows_as_batch and num_decode == len(
-                    positions
+                # The runner feeds a decode-only step as one row per request,
+                # except through the multimodal forward.
+                batch_rows = (
+                    runtime.decode_rows_as_batch
+                    and num_decode == len(positions)
+                    and not prompt_positions
                 )
                 if batch_rows:
                     input_ids = input_ids.reshape(-1, 1)
@@ -603,6 +652,11 @@ class TestQSAPaged:
                     paged_lm.model(
                         input_ids,
                         cache=[OffsetCache(max(ctx.offsets)) for _ in range(8)],
+                        **(
+                            {"position_ids": packed_positions}
+                            if packed_positions is not None
+                            else {}
+                        ),
                     )
                 )
                 if batch_rows:
@@ -693,6 +747,83 @@ class TestQSAPaged:
         )
         for want, got in zip(expected, actual, strict=True):
             np.testing.assert_allclose(got, want, atol=2e-3)
+
+    @pytest.mark.parametrize("score_kernel_rows", [64, 0])
+    def test_image_positions_reach_the_block_keys(
+        self, monkeypatch, score_kernel_rows
+    ) -> None:
+        """A multimodal request's block keys are rotated with the position of
+        each block's first token: an image grid's positions, not token indices.
+
+        The prompt is ten text tokens, a 6 by 8 image and more text, 100 tokens
+        in all; what the request generates continues after the prompt's last
+        position. It shares its steps with a text request.
+        """
+        monkeypatch.setattr(qsa, "_SCORE_KERNEL_MAX_ROWS", score_kernel_rows)
+        runtime, reference_lm, paged_lm = self._models(prefix_caching=False)
+        num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        num_state_groups = len(runtime.state_scheduler_group_indices())
+        requests = ("image", "text")
+        pages = 8
+        kv_blocks = {
+            req: [
+                [pages * (len(requests) * g + r) + i for i in range(pages)]
+                for g in range(num_kv_groups)
+            ]
+            for r, req in enumerate(requests)
+        }
+        first_state = pages * len(requests) * num_kv_groups
+        state_rows = {
+            req: [
+                [first_state + r * num_state_groups + g]
+                for g in range(num_state_groups)
+            ]
+            for r, req in enumerate(requests)
+        }
+        rows, cols = np.divmod(np.arange(48), 8)
+        image = np.stack([np.full(48, 10), 10 + rows, 10 + cols])
+        tail = np.broadcast_to(18 + np.arange(42), (3, 42))
+        head = np.broadcast_to(np.arange(10), (3, 10))
+        prompt = np.concatenate([head, image, tail], axis=1)
+        delta = int(prompt[0, -1]) + 1 - prompt.shape[1]
+        rng = np.random.default_rng(5)
+        tokens = {req: (0, rng.integers(9, 500, size=120).tolist()) for req in requests}
+        # The image request turns sparse inside the image, completes blocks
+        # across steps, and decodes past its prompt.
+        steps = [
+            (("image", "text"), (15, 30), 0),
+            (("image", "text"), (22, 1), 0),
+            (("text", "image"), (1, 41), 1),
+            (("image", "text"), (22, 30), 0),
+            (("image", "text"), (1, 1), 2),
+            (("text", "image"), (1, 1), 2),
+            (("image",), (1,), 1),
+            (("image", "text"), (1, 1), 2),
+        ]
+        expected, actual = self._run(
+            runtime,
+            reference_lm,
+            paged_lm,
+            tokens,
+            steps,
+            kv_blocks,
+            state_rows,
+            prompt_positions={"image": (prompt, delta)},
+        )
+        for want, got in zip(expected, actual, strict=True):
+            np.testing.assert_allclose(got, want, atol=2e-3)
+
+    def test_image_rows_without_prompt_positions_are_refused(self) -> None:
+        ctx = PagedAttentionContext(
+            slot_mapping=[0],
+            block_tables=[[0]],
+            context_lens=[1],
+            offsets=[0],
+            cu_seqlens=[0, 1],
+        )
+        ctx.segment_positions = [mx.zeros((3, 1, 1), dtype=mx.int32)]
+        with pytest.raises(NotImplementedError, match="prompt positions"):
+            qsa.build_step_plan(ctx, [[0]], 16, ratio=4, block_topk=4)
 
     def test_decode_grows_past_the_budget_and_a_cached_prefix_is_reused(self) -> None:
         """A request that decodes from dense into sparse rows pools the blocks

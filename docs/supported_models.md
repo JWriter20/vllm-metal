@@ -230,8 +230,10 @@ Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
 indexer budget (2,048 tokens plus the open block) attend only the blocks the
 indexer selects, so `--max-model-len` is not capped; the indexer keys take a
 quarter more KV cache per token. Checkpoints that ship no chat template need
-`--chat-template`. Images, speculative decoding (including MTP), TurboQuant and
-KV offloading are unsupported.
+`--chat-template`. Image and video input are served by the Qwen3.5 adapter;
+such a request's steps, decode included, take the packed multimodal forward
+rather than the batched decode rows. Speculative decoding (including MTP),
+TurboQuant and KV offloading are unsupported.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most

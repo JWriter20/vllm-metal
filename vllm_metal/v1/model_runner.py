@@ -184,6 +184,10 @@ class RequestState:
     # Decode reconstructs M-RoPE positions as
     # ``len(token_ids) - 1 + mrope_position_delta``; ``None`` for text-only.
     mrope_position_delta: int | None = None
+    # Full-prompt M-RoPE positions ``(3, prompt_len)``, kept when a layer
+    # selects context blocks by position (QSA): a block's key is rotated with
+    # the position of its first token, which an earlier step may have computed.
+    mrope_prompt_positions: np.ndarray | None = None
     # Scheduler-reconciled prefix-cache-hit boundary (the same value used to
     # resume the target's own paged prefill, see `_admit_request`).
     # DraftModelProposer reuses this as the draft cache's ingest
@@ -2568,6 +2572,10 @@ class MetalModelRunner:
                     "follow-up to RFC #319."
                 )
 
+        keeps_prompt_positions = bool(
+            getattr(self._paged_attention_runtime, "needs_prompt_positions", False)
+        )
+        ctx_request_positions: list[tuple[np.ndarray, int] | None] = []
         # Full-prompt M-RoPE positions per mm prefill request.
         mm_request_meta: dict[
             str, tuple[mx.array, int, list[MultiModalFeatureSpec]]
@@ -2587,6 +2595,15 @@ class MetalModelRunner:
                 full_prompt, sorted_features
             )
             mm_request_meta[pr.req_id] = (full_positions, delta, sorted_features)
+            pr_state = self._request_states.get(pr.req_id)
+            if (
+                keeps_prompt_positions
+                and pr_state is not None
+                and pr_state.mrope_prompt_positions is None
+            ):
+                pr_state.mrope_prompt_positions = np.array(
+                    full_positions[:, 0, :], dtype=np.int64
+                )
 
         total_len = int(input_ids.shape[1])
         visual_pos_masks_np = np.zeros(total_len, dtype=bool)
@@ -2622,6 +2639,13 @@ class MetalModelRunner:
             )
             ctx_segment_positions.append(seg_positions if is_mm_decode else None)
             ctx_segment_bidi.append(None)
+            ctx_request_positions.append(
+                (state.mrope_prompt_positions, int(state.mrope_position_delta))
+                if state is not None
+                and state.mrope_position_delta is not None
+                and state.mrope_prompt_positions is not None
+                else None
+            )
             position_ids_parts.append(seg_positions)
             cursor += n
 
@@ -2631,6 +2655,13 @@ class MetalModelRunner:
                 full_positions, _delta, sorted_features = mm_request_meta[pr.req_id]
                 seg_positions = full_positions[:, :, pr.start_pos : pr.start_pos + n]
                 ctx_segment_positions.append(seg_positions)
+                pr_state = self._request_states.get(pr.req_id)
+                ctx_request_positions.append(
+                    (pr_state.mrope_prompt_positions, int(_delta))
+                    if pr_state is not None
+                    and pr_state.mrope_prompt_positions is not None
+                    else None
+                )
                 ctx_segment_bidi.append(
                     self._bidi_ranges_for_chunk(pr, sorted_features) if kinds else None
                 )
@@ -2721,6 +2752,7 @@ class MetalModelRunner:
                     mx.array(offset_arr)[None, None, :], (3, 1, n)
                 )
                 ctx_segment_positions.append(None)
+                ctx_request_positions.append(None)
                 ctx_segment_bidi.append(None)
                 position_ids_parts.append(seg_positions)
             cursor += n
@@ -2753,6 +2785,11 @@ class MetalModelRunner:
             ctx.segment_positions = (
                 ctx_segment_positions
                 if getattr(adapter, "supplies_segment_positions", True)
+                else None
+            )
+            ctx.request_positions = (
+                ctx_request_positions
+                if any(p is not None for p in ctx_request_positions)
                 else None
             )
             ctx.bidi_layer_kinds = kinds
@@ -2836,12 +2873,14 @@ class MetalModelRunner:
             self._lora.add_adapter(new_req.lora_request)
 
         mrope_position_delta = None
+        mrope_prompt_positions = None
         if req_id in self._awaiting_readmission:
             # Preemption retains the old state for in-flight sampling. Only
             # readmission replaces its history with the scheduler's snapshot.
             preempted = self._request_states[req_id]
             generator = preempted.generator
             mrope_position_delta = preempted.mrope_position_delta
+            mrope_prompt_positions = preempted.mrope_prompt_positions
             self._awaiting_readmission.remove(req_id)
             self._paged_request_seq_lens.pop(req_id, None)
             self._mm_bidi_states.pop(req_id, None)
@@ -2857,6 +2896,7 @@ class MetalModelRunner:
             block_ids=self._copy_paged_block_ids(new_req.block_ids),
             lora_id=_lora_id_from_request_data(new_req),
             mrope_position_delta=mrope_position_delta,
+            mrope_prompt_positions=mrope_prompt_positions,
             num_computed_tokens=new_req.num_computed_tokens,
         )
         # generated_tokens stays zero until prefill completes, including when
