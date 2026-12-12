@@ -102,9 +102,11 @@ class Harness:
 
     def new_requests(self, rows: int, max_tokens: int) -> list[dict]:
         pages = -(-max_tokens // self.block_size)
-        # State rows first: the state caches bound their slot ids.
+        # State rows first: the state caches bound their slot ids. One state
+        # block per page, as the aligned state manager expects.
         states = [
-            [self._take(1) for _ in range(self.num_state_groups)] for _ in range(rows)
+            [self._take(pages) for _ in range(self.num_state_groups)]
+            for _ in range(rows)
         ]
         requests = []
         for state in states:

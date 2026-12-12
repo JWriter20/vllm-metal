@@ -179,10 +179,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block and run on a slower, position-exact path (default on). Set to "0"
     # to restore the packed row.
     "VLLM_METAL_QWEN4_BATCH_DECODE": _bool("VLLM_METAL_QWEN4_BATCH_DECODE", True),
-    # Qwen4: run decode-only steps through merged projections and fused glue
-    # kernels (opt-in; see attention/impls/qwen4_fast.py). Keeps a second copy
-    # of the merged weights, about 13 GiB for the 35B model. Outputs are not
-    # bit-identical to the reference path. Set to "1" to enable.
+    # Qwen4: run decode-only steps through fused kernels for the gated
+    # residuals, the MoE block and the GDN step (opt-in; see
+    # attention/impls/qwen4_fast.py). Keeps merged copies of a few small
+    # projections, well under 1 GiB for the 35B model. Outputs are not
+    # bit-identical to the reference path: the router ranks logits, where the
+    # reference breaks ties among rounded probabilities arbitrarily. Steps and
+    # layers it does not cover take the reference path. Set to "1" to enable.
     "VLLM_METAL_QWEN4_FAST_DECODE": _bool("VLLM_METAL_QWEN4_FAST_DECODE", False),
     # Diagnostic for the fast decode path: compare its stateless blocks with
     # the reference modules at every call and log the outliers. Several times
