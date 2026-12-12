@@ -1,0 +1,3 @@
+# Upstream wheel whose native artifacts fleet/build.sh reuses on a host without
+# Xcode's Metal toolchain: <release tag> <commit it was built from> <sha256 of the cp312 wheel>
+v0.35.0.dev20261210103048 7c93bc02201f03d5a8da3fcb688615c1ef835eda e409265034dabe00fe8e5b84bbac7989474ea88bff4893674f66c83c9e734c89
