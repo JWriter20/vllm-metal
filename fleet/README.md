@@ -86,6 +86,17 @@ run time through `mx.fast.metal_kernel`, which needs no toolchain. With full
 Xcode installed and `xcodebuild -downloadComponent MetalToolchain` done,
 `build.sh` compiles everything from source instead.
 
+Upstream prunes old dev releases, so the wheel in `fleet/native-base` can
+disappear (it 404ed on 2026-12-12). Then reuse the artifacts of a local wheel,
+normally the previous fleet build, which carries the same files; `build.sh`
+checks its sha256 and that the native sources match the commit you name:
+
+```bash
+FLEET_NATIVE_WHEEL=dist/vllm_metal-0.35.0+q4.4-cp312-cp312-macosx_15_0_arm64.whl \
+FLEET_NATIVE_SHA256=e873770d16c32808ef14517aecce6692564c51036d115a3eaeb680ef08f1fd20 \
+FLEET_NATIVE_COMMIT=fleet-v0.35.0+q4.4 fleet/build.sh
+```
+
 The capture profiler in `docs/profiling.md` (`.gputrace` in Xcode's GPU
 debugger) also needs full Xcode.
 

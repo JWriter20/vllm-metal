@@ -12,7 +12,18 @@
 #     wheel named in fleet/native-base, which is only valid while this
 #     checkout's native sources are identical to that wheel's commit. The
 #     script checks that and refuses to build otherwise.
+#   - when that release is gone (it 404s once upstream prunes dev releases),
+#     name a local wheel that carries the same artifacts, with its sha256 and
+#     the commit (or tag) whose native sources it was built from, e.g. the
+#     previous fleet wheel:
+#       FLEET_NATIVE_WHEEL=dist/vllm_metal-0.35.0+q4.4-cp312-cp312-macosx_15_0_arm64.whl \
+#       FLEET_NATIVE_SHA256=e873770d16c32808ef14517aecce6692564c51036d115a3eaeb680ef08f1fd20 \
+#       FLEET_NATIVE_COMMIT=fleet-v0.35.0+q4.4 fleet/build.sh
+#     The same source check applies, against FLEET_NATIVE_COMMIT.
 set -euo pipefail
+if [ -n "${FLEET_NATIVE_WHEEL:-}" ]; then
+  FLEET_NATIVE_WHEEL=$(cd "$(dirname "$FLEET_NATIVE_WHEEL")" && pwd)/$(basename "$FLEET_NATIVE_WHEEL")
+fi
 cd "$(dirname "$0")/.."
 ROOT=${FLEET_ROOT:-$HOME/vllm-metal-builds}
 UV=${UV:-$(command -v uv || echo "$HOME/.local/bin/uv")}
@@ -43,7 +54,13 @@ if xcrun -f metal >/dev/null 2>&1; then
   "$py" -m vllm_metal.metal.build
 else
   read -r base_tag base_commit base_sha < <(grep -v '^#' fleet/native-base)
-  echo "== no Metal compiler: reusing native artifacts of upstream $base_tag"
+  local_whl=${FLEET_NATIVE_WHEEL:-}
+  if [ -n "$local_whl" ]; then
+    [ -n "${FLEET_NATIVE_SHA256:-}" ] && [ -n "${FLEET_NATIVE_COMMIT:-}" ] || {
+      echo "FLEET_NATIVE_WHEEL needs FLEET_NATIVE_SHA256 and FLEET_NATIVE_COMMIT" >&2; exit 1; }
+    base_tag=$(basename "$local_whl") base_commit=$FLEET_NATIVE_COMMIT base_sha=$FLEET_NATIVE_SHA256
+  fi
+  echo "== no Metal compiler: reusing native artifacts of $base_tag"
   git cat-file -e "$base_commit^{commit}" 2>/dev/null || git fetch -q https://github.com/vllm-project/vllm-metal "$base_commit"
   # Everything the artifacts are compiled from: shaders, C++/ObjC++, headers.
   if ! git diff --quiet "$base_commit" HEAD -- \
@@ -53,8 +70,14 @@ else
     echo "or move fleet/native-base to an upstream wheel whose native sources match" >&2
     exit 1
   fi
-  whl=vllm_metal-${base_tag#v}-cp312-cp312-macosx_15_0_arm64.whl
-  curl -sSfL -o "$wheels/$whl" "https://github.com/vllm-project/vllm-metal/releases/download/$base_tag/$whl"
+  if [ -n "$local_whl" ]; then
+    whl=$(basename "$local_whl")
+    cp "$local_whl" "$wheels/$whl"
+  else
+    whl=vllm_metal-${base_tag#v}-cp312-cp312-macosx_15_0_arm64.whl
+    curl -sSfL -o "$wheels/$whl" "https://github.com/vllm-project/vllm-metal/releases/download/$base_tag/$whl" || {
+      echo "could not download $whl; set FLEET_NATIVE_WHEEL (see the header of this script)" >&2; exit 1; }
+  fi
   echo "$base_sha  $wheels/$whl" | shasum -a 256 -c -
   unzip -q -o "$wheels/$whl" 'vllm_metal/metal/_paged_ops*' 'vllm_metal/metal/*.metallib' 'vllm_metal/pytorch_backend/_mps_ops*' -d "$wheels/native"
   cp "$wheels"/native/vllm_metal/metal/* vllm_metal/metal/
