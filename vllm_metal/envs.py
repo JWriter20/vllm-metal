@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_FAST_DECODE: bool = False
     VLLM_METAL_QWEN4_FAST_DECODE_CHECK: bool = False
     VLLM_METAL_SPEC_SAMPLED_VERIFY: bool = True
+    VLLM_METAL_MTP_MAX_BATCH: int = 2
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS: int = 0
@@ -198,6 +199,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # top-k/top-p/min-p, penalties, structured output) and verifies them by
     # speculative sampling. "0": greedy requests only.
     "VLLM_METAL_SPEC_SAMPLED_VERIFY": _bool("VLLM_METAL_SPEC_SAMPLED_VERIFY", True),
+    # Qwen4 MTP drafts only while a step holds at most this many requests:
+    # past it a verify step costs more than its accepted tokens save. Busier
+    # steps run as plain decode steps and drop the head's per-request caches
+    # (drafting resumes, with less context, once the batch shrinks).
+    "VLLM_METAL_MTP_MAX_BATCH": _int("VLLM_METAL_MTP_MAX_BATCH", 2, minimum=0),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
     # elementwise glue. Bitwise-identical on the quantized serving path;

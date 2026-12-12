@@ -28,6 +28,7 @@ import numpy as np
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
+import vllm_metal.envs as envs
 from vllm_metal.v1.proposer import NoOwnKVProposer, ProposeContext
 
 if TYPE_CHECKING:
@@ -115,6 +116,7 @@ class Qwen4MTPProposer(NoOwnKVProposer):
         self._capture = _HiddenCapture()
         self._capture.install(inner.hyper_connection_mixer)
         self._sessions: dict[str, _Session] = {}
+        self.max_batch = envs.VLLM_METAL_MTP_MAX_BATCH
         self.num_drafts = 0
         self.num_accepted = 0
         self._steps = 0
@@ -226,6 +228,11 @@ class Qwen4MTPProposer(NoOwnKVProposer):
             self._sessions.pop(req_id, None)
         hidden = self._capture.take()
         if hidden is None:
+            return None
+        if len(ctx.decode_reqs) + len(ctx.prefill_reqs) > self.max_batch:
+            # Busy step: no drafts, and no feeds (each costs a head forward
+            # per request). The head's caches would miss these positions.
+            self._sessions.clear()
             return None
         controller = self._runner._spec_decode_controller
         cu = ctx.cu_seqlens
