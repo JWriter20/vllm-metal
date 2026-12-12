@@ -113,25 +113,43 @@ def layer():
     return _small_quantized_model().language_model.model.layers[0]
 
 
-def _run_residual(residual: qwen4_fast._Residual, tier: str, x: mx.array):
+def _run_residual(
+    residual: qwen4_fast._Residual, tier: str, x: mx.array, inject=None
+) -> tuple:
     linears = qwen4_fast._residual_linears(residual.module)
     if tier == "fused":
-        return residual.fused(x)
-    return residual.glue(x, linears, qwen4_fast._lora_parts(linears))
+        return residual.fused(x, inject)
+    if inject is not None:
+        x = residual.inject(inject[0], x, inject[1])
+    return (*residual.glue(x, linears, qwen4_fast._lora_parts(linears)), x)
 
 
 @pytest.mark.parametrize("rows", [1, 5])
 @pytest.mark.parametrize("tier", ["glue", "fused"])
-def test_gated_residual_matches_reference(layer, rows, tier) -> None:
+@pytest.mark.parametrize("inject", [False, True])
+def test_gated_residual_matches_reference(layer, rows, tier, inject) -> None:
+    """With ``inject`` the residual first adds the previous branch's injection
+    to its input and returns that sum as the new hidden state."""
     module = layer.attn_hyper_connection
     residual = qwen4_fast._Residual(module, module.hc_norm.eps)
     assert residual.fused is not None
     mx.random.seed(rows)
     x = (2 * mx.random.normal((rows, 1, 1024))).astype(mx.bfloat16)
-    want_mixed, _, want_gate = module(x)
+    pending = None
+    want_hidden = x
+    if inject:
+        branch = mx.random.normal((rows, 1, 256)).astype(mx.bfloat16)
+        logits = mx.random.normal((rows, 4)).astype(mx.bfloat16)
+        pending = (branch, logits)
+        gate = 2 * mx.sigmoid(logits / 4)
+        want_hidden = x + (branch[..., None, :] * gate[:, None, :, None]).reshape(
+            x.shape
+        )
+    want_mixed, _, want_gate = module(want_hidden)
 
-    mixed, inj = _run_residual(residual, tier, x)
+    mixed, inj, hidden = _run_residual(residual, tier, x, pending)
 
+    _assert_close(hidden, want_hidden, steps=1)
     _assert_close(mixed, want_mixed, steps=2)
     gate = 2 * mx.sigmoid(inj.astype(mx.float32) / module.hc_count)
     _assert_close(gate, want_gate, steps=2)
@@ -271,7 +289,7 @@ def test_blocks_add_each_rows_adapter(rows, residual_fused, moe_fused) -> None:
         != moe_fused
     )
     want_mixed, _, want_gate = module(hyper)
-    mixed, got_inj = residual(hyper)
+    mixed, got_inj, _ = residual(hyper)
     _assert_close(mixed, want_mixed, steps=2)
     _assert_close(2 * mx.sigmoid(got_inj.astype(mx.float32) / 4), want_gate, steps=2)
 

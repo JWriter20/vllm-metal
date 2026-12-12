@@ -210,6 +210,107 @@ _GDN_OUT = """
 """
 
 
+# GDN decode step in one kernel, one threadgroup of 32 SIMD groups per (row,
+# value head): the causal conv (with SiLU) of the head's q, k and v channels
+# and its compact state update, L2-normalized q and k, the decay g and rate
+# beta, the recurrent update (each SIMD group owns DV/32 value columns, its
+# 32 lanes the DK key channels), and the gated per-head RMS norm of the
+# output. Each step rounds as the separate kernels do. q and k channels are
+# shared by HV/HK value heads; the first of them writes their conv state.
+_GDN_STEP = """
+    threadgroup float qkv[2 * DK + DV];
+    threadgroup float ys[DV];
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg = thread_position_in_threadgroup.y;
+    uint li = sg * 32 + lane;
+    uint n = thread_position_in_grid.z;
+    uint r = n / HV;
+    uint hv = n % HV;
+    uint hk = hv / (HV / HK);
+    if (li < 2 * DK + DV) {
+        uint which = li / DK;
+        uint j = li % DK;
+        uint c = (which == 0) ? hk * DK + j
+            : (which == 1) ? KD + hk * DK + j : 2 * KD + hv * DV + (li - 2 * DK);
+        size_t cbase = size_t(cslot[r]) * cst_strides[0] + c;
+        float inp = float(p[r * P + c]);
+        float acc = 0.0f;
+        for (uint t = 0; t < KS - 1; t++) {
+            acc += float(cst[cbase + t * CONV]) * float(cw[c * KS + t]);
+        }
+        acc += inp * float(cw[c * KS + KS - 1]);
+        T conv = static_cast<T>(acc);
+        auto tail = 1 / (1 + metal::precise::exp(metal::abs(conv)));
+        T sgm = (conv < 0) ? tail : 1 - tail;
+        T y = conv * sgm;
+        qkv[li] = float(y);
+        if (which == 2 || hv % (HV / HK) == 0) {
+            uint obase = r * (KS - 1) * CONV + c;
+            for (uint t = 0; t + 1 < KS - 1; t++) {
+                cout[obase + t * CONV] = cst[cbase + (t + 1) * CONV];
+            }
+            cout[obase + (KS - 2) * CONV] = static_cast<CT>(inp);
+        }
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    constexpr uint NPT = DK / 32;
+    float qv[NPT], kv[NPT];
+    float sq = 0.0f, sk = 0.0f;
+    for (uint i = 0; i < NPT; i++) {
+        qv[i] = qkv[lane * NPT + i];
+        kv[i] = qkv[DK + lane * NPT + i];
+        sq += qv[i] * qv[i];
+        sk += kv[i] * kv[i];
+    }
+    float qs = metal::precise::rsqrt(simd_sum(sq) + 1e-6f);
+    float ks = metal::precise::rsqrt(simd_sum(sk) + 1e-6f);
+    for (uint i = 0; i < NPT; i++) {
+        qv[i] = float(T(qv[i] * qs * QSCALE));
+        kv[i] = float(T(kv[i] * ks));
+    }
+    T shifted = T(float(p[r * P + AOFF + hv]) + float(dt[hv]));
+    float a = float(shifted);
+    T sp = T(metal::max(a, 0.0f)
+        + metal::precise::log(1.0f + metal::precise::exp(-metal::abs(a))));
+    float g = metal::precise::exp(-metal::precise::exp(float(alog[hv])) * float(sp));
+    float beta = float(T(q4_sig(float(p[r * P + BOFF + hv]))));
+    size_t sbase = size_t(rslot[r]) * rst_strides[0];
+    for (uint m = 0; m < DV / 32; m++) {
+        uint dv = sg * (DV / 32) + m;
+        size_t at = sbase + size_t(hv * DV + dv) * DK + lane * NPT;
+        float st[NPT];
+        float kv_mem = 0.0f;
+        for (uint i = 0; i < NPT; i++) {
+            st[i] = float(rst[at + i]) * g;
+            kv_mem += st[i] * kv[i];
+        }
+        kv_mem = simd_sum(kv_mem);
+        float delta = (qkv[2 * DK + dv] - kv_mem) * beta;
+        float out = 0.0f;
+        size_t oat = (size_t(r * HV + hv) * DV + dv) * DK + lane * NPT;
+        for (uint i = 0; i < NPT; i++) {
+            st[i] += kv[i] * delta;
+            out += st[i] * qv[i];
+            rout[oat + i] = static_cast<RT>(st[i]);
+        }
+        out = simd_sum(out);
+        if (lane == 0) ys[dv] = float(T(out));
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (sg < DV / 32) {
+        float ss = 0.0f;
+        for (uint i = 0; i < DV / 32; i++) {
+            float u = ys[lane * (DV / 32) + i];
+            ss += u * u;
+        }
+        ss = simd_sum(ss);
+        uint c = sg * 32 + lane;
+        T nrm = T(ys[c] * metal::precise::rsqrt(ss / float(DV) + EPS) * float(nw[c]));
+        o[r * VD + hv * DV + c] = T(float(nrm) * q4_sig(float(p[r * P + ZOFF + hv * DV + c])));
+    }
+"""
+
+
 # 8-bit affine weights: four values per packed word.
 _UNPACK8 = """
 inline float4 q4_unpack8(uint word) {
@@ -218,29 +319,61 @@ inline float4 q4_unpack8(uint word) {
 }
 """
 
-# Gated residual, first half: the merged [down | inject] matrix (8-bit
-# affine) times the normalized streams, then silu(down / C) or the raw
-# injection logit. One threadgroup of 256 threads per four output rows; each
-# thread takes D/256 inputs, loaded four at a time and shared by the four
-# rows, and the SIMD groups' partial sums meet in threadgroup memory. MLX's
-# quantized matmul walks all K = C*H inputs of a row in a few threads, which
-# for this small, wide matrix costs several times the kernel-launch floor.
+# Gated residual, first half: the stream norm, then the merged [down |
+# inject] matrix (8-bit affine) times the normalized streams, then
+# silu(down / C) or the raw injection logit. One threadgroup of 256 threads
+# per four output rows; each thread takes D/256 inputs, loaded four at a time
+# and shared by the four rows, and the SIMD groups' partial sums meet in
+# threadgroup memory. MLX's quantized matmul walks all K = C*H inputs of a row
+# in a few threads, which for this small, wide matrix costs several times the
+# kernel-launch floor. Every threadgroup reads the whole input, so each one
+# computes the norm itself; the first writes the per-stream scales for the
+# second half. With INJECT the input is first x + branch * 2 * sigmoid(inj /
+# C), the previous branch's injection, and the first threadgroup also writes
+# that sum out as the new hidden state.
 _RESIDUAL_DOWN = """
     threadgroup float part[8][4];
+    threadgroup float sums[8];
     uint t = thread_position_in_grid.x;
     uint n = thread_position_in_grid.y;
     uint b = n / NB;
     uint r0 = (n % NB) * 4;
     uint lo = t * (D / 256);
+    uint g = lo / H;
     const device vec<T, 4>* x4 = (const device vec<T, 4>*)(x + b * D + lo);
+    float4 xv[D / 1024];
+#if INJECT
+    T gate = T(2.0f * float(T(q4_sig(float(T(float(pinj[b * C + g]) / float(C)))))));
+    const device vec<T, 4>* br4 = (const device vec<T, 4>*)(br + b * H + lo % H);
+#endif
+    float ss = 0.0f;
+    for (uint j = 0; j < D / 1024; j++) {
+        float4 v = float4(x4[j]);
+#if INJECT
+        v = float4(vec<T, 4>(v + float4(vec<T, 4>(float4(br4[j]) * float(gate)))));
+        if (n % NB == 0) {
+            ((device vec<T, 4>*)(hout + b * D + lo))[j] = vec<T, 4>(v);
+        }
+#endif
+        xv[j] = v;
+        ss += metal::dot(v, v);
+    }
+    ss = simd_sum(ss);
+    if (t % 32 == 0) sums[t / 32] = ss;
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    float total_ss = 0.0f;
+    for (uint k = 0; k < SPS; k++) total_ss += sums[g * SPS + k];
+    float scale = metal::precise::rsqrt(total_ss / float(H) + EPS);
+    if (n % NB == 0 && t % (32 * SPS) == 0) scales[b * C + g] = scale;
+    const device vec<T, 4>* nw4 = (const device vec<T, 4>*)(nw + lo);
     float sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     float sx = 0.0f;
     for (uint j = 0; j < D / 1024; j++) {
-        float4 xv = float4(x4[j]);
-        sx += xv.x + xv.y + xv.z + xv.w;
+        float4 xn = float4(vec<T, 4>(xv[j] * scale * (1.0f + float4(nw4[j]))));
+        sx += xn.x + xn.y + xn.z + xn.w;
         for (uint k = 0; k < 4; k++) {
             uint r = metal::min(r0 + k, R - 1);
-            sq[k] += metal::dot(q4_unpack8(w[(size_t(r) * D + lo) / 4 + j]), xv);
+            sq[k] += metal::dot(q4_unpack8(w[(size_t(r) * D + lo) / 4 + j]), xn);
         }
     }
     uint gi = lo / GS;
@@ -254,7 +387,7 @@ _RESIDUAL_DOWN = """
     uint r = r0 + t;
     if (t < 4 && r < R) {
         float total = 0.0f;
-        for (uint g = 0; g < 8; g++) total += part[g][t];
+        for (uint q = 0; q < 8; q++) total += part[q][t];
         if (r < RANK) {
             T d = T(float(T(total)) / float(C));
             act[b * RANK + r] = T(float(d) * float(T(q4_sig(float(d)))));
@@ -265,7 +398,8 @@ _RESIDUAL_DOWN = """
 """
 
 # Gated residual, second half, one SIMD group per four output channels: the
-# up projection's C rows for each channel (8-bit affine), then the stream mix.
+# up projection's C rows for each channel (8-bit affine), then the stream mix
+# with the normalized input, recomputed from the hidden state and the scales.
 _RESIDUAL_UP_MIX = """
     uint t = thread_position_in_grid.x;
     uint n = thread_position_in_grid.y;
@@ -298,8 +432,10 @@ _RESIDUAL_UP_MIX = """
         uint c = c0 + t;
         float s = 0.0f;
         for (uint g = 0; g < C; g++) {
+            uint p = g * H + c;
+            T xn = T(float(x[b * D + p]) * scales[b * C + g] * (1.0f + float(nw[p])));
             T m = T(q4_sig(float(T(u[g]))));
-            T v = T(float(m) * float(x[b * D + g * H + c]));
+            T v = T(float(m) * float(xn));
             s = float(T(s + float(v)));
         }
         o[b * H + c] = T(s / float(C));
@@ -707,7 +843,10 @@ class _GatedResidual:
 
 
 class _FusedResidual:
-    """Gated residual in three kernels, two of which do their own 8-bit matmuls."""
+    """Gated residual in two kernels that do their own 8-bit matmuls.
+
+    ``inject`` folds the previous branch's injection into the first kernel.
+    """
 
     def __init__(self, module: Any, eps: float, merged: _MergedLinear) -> None:
         self.module = module
@@ -723,25 +862,29 @@ class _FusedResidual:
         consts = (
             f"const uint H = {h}; const uint C = {c}; const uint D = {c * h}; "
             f"const uint R = {self.out_rows}; const uint RANK = {self.rank}; "
-            f"const uint NB = {self.row_blocks}; const uint GS = {gs};"
+            f"const uint NB = {self.row_blocks}; const uint GS = {gs}; "
+            f"const uint SPS = {256 // c // 32}; const float EPS = {float(eps)!r}f;"
         )
-        tag = f"{c}_{h}_{self.rank}_{self.out_rows}_{gs}"
-        self.norm = _kernel(
-            f"q4_group_norm_{c}_{h}",
-            ["x", "w"],
-            ["o"],
-            consts + f"const float EPS = {float(eps)!r}f;" + _GROUP_NORM,
-        )
-        self.down = _kernel(
-            f"q4_residual_down_{tag}",
-            ["x", "w", "ws", "wb"],
-            ["act", "inj"],
-            consts + _RESIDUAL_DOWN,
-        )
+        eps_tag = repr(float(eps)).replace("-", "m").replace(".", "p")
+        tag = f"{c}_{h}_{self.rank}_{self.out_rows}_{gs}_{eps_tag}"
+        self.down = [
+            _kernel(
+                f"q4_residual_down_{tag}",
+                ["x", "nw", "w", "ws", "wb"],
+                ["act", "inj", "scales"],
+                consts + "\n#define INJECT 0\n" + _RESIDUAL_DOWN,
+            ),
+            _kernel(
+                f"q4_residual_inject_down_{tag}",
+                ["x", "br", "pinj", "nw", "w", "ws", "wb"],
+                ["act", "inj", "scales", "hout"],
+                consts + "\n#define INJECT 1\n" + _RESIDUAL_DOWN,
+            ),
+        ]
         up_gs = _base(module.input_mix_weight_up).group_size
         self.up_mix = _kernel(
             f"q4_residual_up_mix_{c}_{h}_{self.rank}_{up_gs}",
-            ["act", "w", "ws", "wb", "x"],
+            ["act", "w", "ws", "wb", "x", "scales", "nw"],
             ["o"],
             consts.replace(f"const uint GS = {gs};", f"const uint GS = {up_gs};")
             + _RESIDUAL_UP_MIX,
@@ -772,6 +915,9 @@ class _FusedResidual:
             and d % 32 == 0
             and d % 1024 == 0
             and down.group_size % (d // 256) == 0
+            and 256 % c == 0
+            and (256 // c) % 32 == 0
+            and h % (d // 256) == 0
             and down.scales.shape[1] * down.group_size == d
             and rank % 128 == 0
             and up.group_size % 4 == 0
@@ -779,39 +925,53 @@ class _FusedResidual:
             and up.scales.shape == (d, rank // up.group_size)
         )
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array | None]:
+    def __call__(
+        self,
+        x: mx.array,
+        inject: tuple[mx.array, mx.array] | None = None,
+    ) -> tuple[mx.array, mx.array | None, mx.array]:
+        """``(mixed, injection logits, hidden state)`` for the rows of ``x``.
+
+        With ``inject = (branch, logits)`` the hidden state is ``x`` plus that
+        branch's injection, as ``_Inject`` computes it.
+        """
         rows = x.shape[0]
         dtype = x.dtype
         template = [("T", dtype)]
         module = self.module
         merged = self.merged
         num_inject = self.out_rows - self.rank
-        normed = self.norm(
-            inputs=[x, module.hc_norm.weight],
-            template=template,
-            grid=(32, rows * self.hc_count, 1),
-            threadgroup=(32, 1, 1),
-            output_shapes=[(rows, self.hc_count * self.hidden)],
-            output_dtypes=[dtype],
-        )[0]
-        act, inj = self.down(
-            inputs=[normed, merged.weight, merged.scales, merged.biases],
-            template=template,
-            grid=(256, rows * self.row_blocks, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(rows, self.rank), (rows, max(num_inject, 1))],
-            output_dtypes=[dtype, dtype],
-        )
+        weights = [module.hc_norm.weight, merged.weight, merged.scales, merged.biases]
+        shapes = [(rows, self.rank), (rows, max(num_inject, 1)), (rows, self.hc_count)]
+        dtypes = [dtype, dtype, mx.float32]
+        if inject is None:
+            act, inj, scales = self.down[0](
+                inputs=[x, *weights],
+                template=template,
+                grid=(256, rows * self.row_blocks, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=shapes,
+                output_dtypes=dtypes,
+            )
+        else:
+            act, inj, scales, x = self.down[1](
+                inputs=[x, *inject, *weights],
+                template=template,
+                grid=(256, rows * self.row_blocks, 1),
+                threadgroup=(256, 1, 1),
+                output_shapes=[*shapes, x.shape],
+                output_dtypes=[*dtypes, dtype],
+            )
         up = _base(module.input_mix_weight_up)
         mixed = self.up_mix(
-            inputs=[act, up.weight, up.scales, up.biases, normed],
+            inputs=[act, up.weight, up.scales, up.biases, x, scales, weights[0]],
             template=template,
             grid=(32, rows * self.hidden // 4, 1),
             threadgroup=(32, 1, 1),
             output_shapes=[(rows, 1, self.hidden)],
             output_dtypes=[dtype],
         )[0]
-        return mixed, (inj if self.has_inject else None)
+        return mixed, (inj if self.has_inject else None), x
 
 
 class _Residual:
@@ -826,7 +986,12 @@ class _Residual:
             else None
         )
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array | None]:
+        self.inject = _Inject(module.hc_count, module.hidden_size)
+
+    def __call__(
+        self, x: mx.array, inject: tuple[mx.array, mx.array] | None = None
+    ) -> tuple[mx.array, mx.array | None, mx.array]:
+        """``(mixed, injection logits, hidden state)``; see ``_FusedResidual``."""
         module = self.module
         linears = _residual_linears(module)
         if self.glue.merged.stale(*linears):
@@ -835,8 +1000,10 @@ class _Residual:
         if self.fused is not None and not (
             lora or _lora_parts((module.input_mix_weight_up,))
         ):
-            return self.fused(x)
-        return self.glue(x, linears, lora)
+            return self.fused(x, inject)
+        if inject is not None:
+            x = self.inject(inject[0], x, inject[1])
+        return (*self.glue(x, linears, lora), x)
 
 
 class _Inject:
@@ -1206,6 +1373,31 @@ class _GDNPlan:
         self.out = _kernel(
             f"q4_gdn_out_{tag}", ["y", "p", "w"], ["o"], consts + _GDN_OUT
         )
+        ks = inner.conv_kernel_size
+        name = f"q4_gdn_step_{tag}_{hk}_{ks}"
+        self.step = _kernels.get(name)
+        if self.step is None:
+            # The state pools are read in place through their row stride.
+            self.step = _kernels[name] = mx.fast.metal_kernel(
+                name=name,
+                input_names=[
+                    "p",
+                    "cst",
+                    "cw",
+                    "cslot",
+                    "rst",
+                    "rslot",
+                    "alog",
+                    "dt",
+                    "nw",
+                ],
+                output_names=["o", "cout", "rout"],
+                source=consts
+                + f"const uint HK = {hk}; const uint KS = {ks};"
+                + _GDN_STEP,
+                header=_SIGMOID,
+                ensure_row_contiguous=False,
+            )
 
     @staticmethod
     def supported(wrapper: Any) -> bool:
@@ -1219,6 +1411,10 @@ class _GDNPlan:
             and inner.head_k_dim % 32 == 0
             and inner.head_k_dim <= 256
             and inner.num_v_heads <= inner.conv_dim
+            and inner.head_v_dim % 32 == 0
+            and 2 * inner.head_k_dim + inner.head_v_dim <= 1024
+            and inner.num_v_heads % inner.num_k_heads == 0
+            and inner.conv_kernel_size >= 2
             and wrapper._lazy_kernels_enabled()
         )
 
@@ -1258,55 +1454,38 @@ def gdn_decode(wrapper: Any, x: mx.array, ctx: Any) -> mx.array | None:
     if _lora_parts(modules):
         projected = _with_lora(plan.merged.lora, x, projected)
     state_cache, cache_idx = wrapper._gdn_state_cache, wrapper._gdn_cache_idx
-    conv_out = wrapper._gdn_lazy.try_conv_decode(
-        projected[..., :conv], inner, state_cache, cache_idx, state.slot_ids
-    )
-    if conv_out is None:
-        raise RuntimeError("Qwen4 fast decode: GDN conv decode kernel refused the step")
+    slot_ids = state.slot_ids
+    conv_view = state_cache.conv_state_for_decode(cache_idx, slot_ids)
+    rec_view = state_cache.recurrent_state_for_decode(cache_idx, slot_ids)
     dtype = x.dtype
-    template = [("T", dtype)]
-    q, k, v, g, beta = plan.prep(
-        inputs=[conv_out, projected, inner.A_log, inner.dt_bias],
-        template=template,
-        grid=(rows * conv, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[
-            (1, rows, hk, dk),
-            (1, rows, hk, dk),
-            (1, rows, hv, dv),
-            (1, rows, hv),
-            (1, rows, hv),
+    ks = inner.conv_kernel_size
+    gated, conv_rows, recurrent_rows = plan.step(
+        inputs=[
+            projected,
+            conv_view.state,
+            inner.conv1d.weight,
+            conv_view.state_slot_ids,
+            rec_view.state,
+            rec_view.state_slot_ids,
+            inner.A_log,
+            inner.dt_bias,
+            inner.norm.weight,
         ],
-        output_dtypes=[dtype, dtype, dtype, mx.float32, dtype],
+        template=[
+            ("T", dtype),
+            ("CT", conv_view.state.dtype),
+            ("RT", rec_view.state.dtype),
+        ],
+        grid=(32, 32, rows * hv),
+        threadgroup=(32, 32, 1),
+        output_shapes=[(1, rows, vd), (rows, ks - 1, conv), (rows, hv, dv, dk)],
+        output_dtypes=[dtype, conv_view.state.dtype, rec_view.state.dtype],
     )
-    from vllm_metal.attention.impls.gdn_lazy import GDNRecurrentDecodeRequest
-
-    y = wrapper._gdn_lazy.try_recurrent_decode(
-        GDNRecurrentDecodeRequest(
-            q=q,
-            k=k,
-            v=v,
-            g=g,
-            beta=beta,
-            state_cache=state_cache,
-            cache_idx=cache_idx,
-            slot_ids=state.slot_ids,
-            output_dtype=dtype,
-            threadgroup_dv=wrapper._recurrent_decode_threadgroup_dv(),
-        )
-    )
-    if y is None:
-        raise RuntimeError(
-            "Qwen4 fast decode: GDN recurrent decode kernel refused the step"
-        )
-    gated = plan.out(
-        inputs=[y, projected, inner.norm.weight],
-        template=template,
-        grid=(rows * vd, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[(1, rows, vd)],
-        output_dtypes=[dtype],
-    )[0]
+    state_cache.write_conv_rows(cache_idx, conv_rows, conv_view.cache_slot_ids)
+    if conv_view.uses_compact_state:
+        state_cache.clear_pending_conv_state(cache_idx)
+    state_cache.clear_pending_recurrent_state(cache_idx)
+    state_cache.set_pending_recurrent_state(cache_idx, slot_ids, recurrent_rows)
     output = inner.out_proj(gated)
     if batch_rows:
         output = output.reshape(rows, 1, -1)
@@ -1371,15 +1550,14 @@ def fast_layer_call(
         return _checked_layer_call(
             layer, plan, hidden_states, mask, cache, position_ids
         )
-    mixed, inj = plan.attn_residual(hidden_states)
+    mixed, inj, _ = plan.attn_residual(hidden_states)
     if layer.is_linear:
         branch = layer.linear_attn(mixed, mask=mask, cache=cache)
     else:
         branch = layer.self_attn(
             mixed, mask=mask, cache=cache, position_ids=position_ids
         )
-    hidden_states = plan.inject(branch, hidden_states, inj)
-    mixed, inj = plan.mlp_residual(hidden_states)
+    mixed, inj, hidden_states = plan.mlp_residual(hidden_states, (branch, inj))
     return plan.moe(mixed, hidden_states, inj)
 
 
@@ -1486,7 +1664,7 @@ def _checked_layer_call(
     def injected(branch: mx.array, hyper: mx.array, weights: mx.array) -> mx.array:
         return hyper + (branch[..., None, :] * weights[..., None]).reshape(hyper.shape)
 
-    mixed, inj = plan.attn_residual(hidden_states)
+    mixed, inj, _ = plan.attn_residual(hidden_states)
     want_mixed, _, want_gate = layer.attn_hyper_connection(hidden_states)
     _report(layer, "attn residual", mixed, want_mixed, 0.03)
     _report(layer, "attn inject gate", gate(inj), want_gate, 0.03)
@@ -1500,7 +1678,7 @@ def _checked_layer_call(
     got = plan.inject(branch, hidden_states, inj)
     _report(layer, "inject", got, injected(branch, hidden_states, want_gate), 0.03)
     hidden_states = got
-    mixed, inj = plan.mlp_residual(hidden_states)
+    mixed, inj, _ = plan.mlp_residual(hidden_states)
     want_mixed, _, want_gate = layer.mlp_hyper_connection(hidden_states)
     _report(layer, "mlp residual", mixed, want_mixed, 0.03)
     got = plan.moe(mixed, hidden_states, inj)
