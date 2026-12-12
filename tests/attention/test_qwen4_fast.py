@@ -192,6 +192,93 @@ def test_moe_block_matches_reference(layer, rows, fused) -> None:
     _assert_close(got, want, steps=3)
 
 
+def _gdn_step_reference(inner, projected, conv_state, recurrent_state):
+    """One GDN decode step in float32 MLX ops, the order of mlx-vlm's layer."""
+    kd, vd = inner.key_dim, inner.value_dim
+    hk, hv = inner.num_k_heads, inner.num_v_heads
+    dk, dv = inner.head_k_dim, inner.head_v_dim
+    rows = projected.shape[0]
+    conv_dim = 2 * kd + vd
+    p = projected.astype(mx.float32)
+    mixed = p[:, :conv_dim]
+    z = p[:, conv_dim : conv_dim + vd]
+    b = p[:, conv_dim + vd : conv_dim + vd + hv]
+    a = p[:, conv_dim + vd + hv :]
+    window = mx.concatenate([conv_state.astype(mx.float32), mixed[:, None]], axis=1)
+    weight = inner.conv1d.weight.astype(mx.float32)[:, :, 0].T
+    conv = nn.silu(mx.sum(window * weight[None], axis=1))
+    q = conv[:, :kd].reshape(rows, hk, dk)
+    k = conv[:, kd : 2 * kd].reshape(rows, hk, dk)
+    v = conv[:, 2 * kd :].reshape(rows, hv, dv)
+    q = q * mx.rsqrt(mx.sum(q * q, axis=-1, keepdims=True) + 1e-6) * dk**-0.5
+    k = k * mx.rsqrt(mx.sum(k * k, axis=-1, keepdims=True) + 1e-6)
+    repeat = hv // hk
+    q, k = mx.repeat(q, repeat, axis=1), mx.repeat(k, repeat, axis=1)
+    g = mx.exp(
+        -mx.exp(inner.A_log.astype(mx.float32))
+        * nn.softplus(a + inner.dt_bias.astype(mx.float32))
+    )
+    beta = mx.sigmoid(b)
+    state = recurrent_state.astype(mx.float32) * g[..., None, None]
+    kv_mem = mx.sum(state * k[:, :, None, :], axis=-1)
+    delta = (v - kv_mem) * beta[..., None]
+    state = state + delta[..., None] * k[:, :, None, :]
+    y = mx.sum(state * q[:, :, None, :], axis=-1)
+    y = y * mx.rsqrt(mx.mean(y * y, axis=-1, keepdims=True) + inner.norm.eps)
+    y = y * inner.norm.weight.astype(mx.float32)
+    out = (y * mx.sigmoid(z.reshape(rows, hv, dv))).reshape(rows, vd)
+    new_conv = window[:, 1:]
+    return out, new_conv, state
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_gdn_step_kernel_matches_reference(rows) -> None:
+    """The single GDN decode kernel: conv with state, q/k L2 norm, decay and
+    rate, recurrent update and gated RMS norm, plus both state updates, read
+    from state pools at arbitrary slots."""
+    gdn = next(
+        layer.linear_attn
+        for layer in _small_quantized_model().language_model.model.layers
+        if layer.is_linear
+    )
+    plan = qwen4_fast._GDNPlan(gdn)
+    hk, hv, dk, dv, kd, vd, conv, width = plan.dims
+    ks = gdn.conv_kernel_size
+    mx.random.seed(40 + rows)
+    projected = mx.random.normal((1, rows, width)).astype(mx.bfloat16)
+    conv_pool = mx.random.normal((6, ks - 1, conv)).astype(mx.bfloat16)
+    rec_pool = 0.3 * mx.random.normal((6, hv, dv, dk))
+    slots = mx.array([4, 1, 3][:rows], dtype=mx.int32)
+
+    out, conv_rows, rec_rows = plan.step(
+        inputs=[
+            projected,
+            conv_pool,
+            gdn.conv1d.weight,
+            slots,
+            rec_pool,
+            slots,
+            gdn.A_log,
+            gdn.dt_bias,
+            gdn.norm.weight,
+        ],
+        template=[("T", mx.bfloat16), ("CT", mx.bfloat16), ("RT", mx.float32)],
+        grid=(32, 32, rows * hv),
+        threadgroup=(32, 32, 1),
+        output_shapes=[(1, rows, vd), (rows, ks - 1, conv), (rows, hv, dv, dk)],
+        output_dtypes=[mx.bfloat16, mx.bfloat16, mx.float32],
+    )
+
+    want_out, want_conv, want_state = _gdn_step_reference(
+        gdn, projected[0], conv_pool[slots], rec_pool[slots]
+    )
+    _assert_close(out[0], want_out, steps=4)
+    np.testing.assert_array_equal(
+        np.array(conv_rows.astype(mx.float32)), np.array(want_conv)
+    )
+    _assert_close(rec_rows, want_state, steps=2)
+
+
 ADAPTER_EVERYWHERE, ADAPTER_SHARED_EXPERT = 11, 12
 
 
