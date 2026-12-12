@@ -989,6 +989,12 @@ class WorkerCachePlanner:
         if explicit is not None and explicit <= 0:
             raise ValueError("--kv-cache-memory-bytes must be positive")
         cache_config = self._worker.vllm_config.cache_config
+        deepseek_plan = getattr(self._worker.model_runner, "deepseek_v41_plan", None)
+        if explicit is None and deepseek_plan is not None:
+            # Its blocks only count tokens (the state lives per request), so
+            # size the placeholder pool to admit max_num_seqs full contexts
+            # instead of handing it the whole budget.
+            explicit = deepseek_plan.pool_bytes(cache_config.block_size, 2)
         if (
             envs.VLLM_METAL_REQUIRE_KV_BUDGET
             and explicit is None
@@ -1005,12 +1011,6 @@ class WorkerCachePlanner:
                 "--kv-cache-memory-bytes (the pool's size) or "
                 "--gpu-memory-utilization (the share for weights and pool)."
             )
-        deepseek_plan = getattr(self._worker.model_runner, "deepseek_v41_plan", None)
-        if explicit is None and deepseek_plan is not None:
-            # Its blocks only count tokens (the state lives per request), so
-            # size the placeholder pool to admit max_num_seqs full contexts
-            # instead of handing it the whole budget.
-            explicit = deepseek_plan.pool_bytes(cache_config.block_size, 2)
         fraction = (
             self._memory_fraction()
             if explicit is None
