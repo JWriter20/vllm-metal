@@ -34,7 +34,10 @@ upstream yet, built from source into a pinned environment.
      the GPU with the rest of the batch; before, one such row sent every
      row's full-vocabulary sampling to one CPU thread
      (`upstream/native-sync-sampling`, off upstream `main`);
-  11. this directory, the version suffix and one changed default:
+  11. Qwen4 fast decode path, off unless `VLLM_METAL_QWEN4_FAST_DECODE=1`:
+     decode-only steps run the gated residuals, the MoE block and the GDN
+     step in run-time Metal kernels (`perf/fast-decode`, off `fleet/main`);
+  12. this directory, the version suffix and one changed default:
      `VLLM_METAL_REQUIRE_KV_BUDGET` is on, so a server refuses to start
      without `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
      `--num-gpu-blocks-override`. Upstream sizes the KV pool as if it had
