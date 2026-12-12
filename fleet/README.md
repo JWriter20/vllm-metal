@@ -30,7 +30,11 @@ upstream yet, built from source into a pinned environment.
   9. Qwen4 image and video input through the Qwen3.5 adapter, with sparse
      attention taking an image request's real positions
      (`upstream/qwen4-images`, stacked on 6);
-  10. this directory, the version suffix and one changed default:
+  10. rows with a penalty or a structured output (json_schema) are sampled on
+     the GPU with the rest of the batch; before, one such row sent every
+     row's full-vocabulary sampling to one CPU thread
+     (`upstream/native-sync-sampling`, off upstream `main`);
+  11. this directory, the version suffix and one changed default:
      `VLLM_METAL_REQUIRE_KV_BUDGET` is on, so a server refuses to start
      without `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
      `--num-gpu-blocks-override`. Upstream sizes the KV pool as if it had
