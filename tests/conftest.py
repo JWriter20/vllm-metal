@@ -213,6 +213,8 @@ def _no_kv_commit_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """
 
     monkeypatch.setenv("VLLM_METAL_KV_COMMIT_PROBE", "0")
+    # Sizing tests state their budget or mean the automatic one.
+    monkeypatch.setenv("VLLM_METAL_REQUIRE_KV_BUDGET", "0")
 
 
 @pytest.fixture

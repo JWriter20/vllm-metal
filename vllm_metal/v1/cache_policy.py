@@ -958,6 +958,23 @@ class WorkerCachePlanner:
         )
         if explicit is not None and explicit <= 0:
             raise ValueError("--kv-cache-memory-bytes must be positive")
+        cache_config = self._worker.vllm_config.cache_config
+        if (
+            envs.VLLM_METAL_REQUIRE_KV_BUDGET
+            and explicit is None
+            and getattr(cache_config, "gpu_memory_utilization", None) is None
+            and getattr(cache_config, "num_gpu_blocks_override", None) is None
+        ):
+            raise ValueError(
+                "VLLM_METAL_REQUIRE_KV_BUDGET is set and the KV cache has no "
+                "explicit size. Automatic sizing would give it everything "
+                "the default --gpu-memory-utilization "
+                f"({cache_config.resolved_gpu_memory_utilization:.2f} of the "
+                "memory macOS recommends for GPU use) leaves after the model "
+                "weights, as if nothing else ran on this machine. Pass "
+                "--kv-cache-memory-bytes (the pool's size) or "
+                "--gpu-memory-utilization (the share for weights and pool)."
+            )
         fraction = (
             self._memory_fraction()
             if explicit is None
