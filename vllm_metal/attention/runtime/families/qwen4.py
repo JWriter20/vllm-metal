@@ -128,3 +128,45 @@ def build_qwen4_hybrid_plan(
     return HybridRuntimePlan(
         layers=layer_plan, family=QWEN4_FAMILY, state_kinds=tuple(state_kinds)
     )
+
+
+def prepare_packed_decode(model: Any) -> None:
+    """Keep mlx-vlm's short-block shortcuts off the packed decode rows.
+
+    mlx-vlm reads a ``(1, L)`` input with ``L <= 8`` as one sequence's
+    speculative block and reproduces single-token numerics by running routed
+    experts and some projections once per position. The paged runtime packs
+    one decode row per request into that shape, so two to eight concurrent
+    requests paid one MoE dispatch per request and layer. Folding the positions
+    into the batch axis keeps the per-position geometry in a single call.
+
+    A lone decode row would otherwise take mlx-vlm's own unpaged forward, which
+    reads the wrapped modules' weights directly.
+    """
+    for root in (model, getattr(model, "language_model", None)):
+        if hasattr(root, "_batch_invariant_decode"):
+            object.__setattr__(root, "_supports_batch_invariant_decode", lambda: False)
+
+    import mlx_vlm.models.linear as mlx_vlm_linear
+
+    if getattr(mlx_vlm_linear.tokenwise, "_vllm_metal_batched", False):
+        return
+
+    def tokenwise(operation: Any, x: Any, *args: Any, axis: int = 1) -> Any:
+        if axis != 1:
+            raise NotImplementedError("packed decode rows fold along axis 1 only")
+        batch, length = x.shape[:2]
+
+        def fold(value: Any) -> Any:
+            return value.reshape(batch * length, 1, *value.shape[2:])
+
+        def unfold(value: Any) -> Any:
+            return value.reshape(batch, length, *value.shape[2:])
+
+        outputs = operation(fold(x), *(fold(arg) for arg in args))
+        if isinstance(outputs, (tuple, list)):
+            return tuple(unfold(part) for part in outputs)
+        return unfold(outputs)
+
+    tokenwise._vllm_metal_batched = True  # type: ignore[attr-defined]
+    mlx_vlm_linear.tokenwise = tokenwise
