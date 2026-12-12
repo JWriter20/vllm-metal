@@ -255,17 +255,28 @@ class GGUFMultiLinear(nn.Module):
 
 
 _READ_CHUNK = 1 << 30
+# F_NOCACHE only keeps page-aligned reads out of the page cache (measured on
+# studio2: an unaligned 1 GB read cached 1.07 GB, an aligned one none), so
+# reads cover whole pages and the tensor is a view into that buffer.
+_PAGE = 16384
 
 
-def _pread_into(fd: int, buf: np.ndarray, offset: int) -> None:
-    """Fill ``buf`` from ``fd`` at ``offset`` with no intermediate copy."""
-    view = memoryview(buf).cast("B")
+def _pread_aligned(fd: int, offset: int, nbytes: int) -> np.ndarray:
+    """Bytes ``[offset, offset + nbytes)`` of ``fd``, read in whole pages."""
+    start = offset - offset % _PAGE
+    end = -(-(offset + nbytes) // _PAGE) * _PAGE
+    buf = np.empty(end - start, np.uint8)
+    view = memoryview(buf)
     done = 0
     while done < len(view):
-        n = os.preadv(fd, [view[done : done + _READ_CHUNK]], offset + done)
+        n = os.preadv(fd, [view[done : done + _READ_CHUNK]], start + done)
         if n <= 0:
-            raise GGUFLoadError(f"Short GGUF read at byte {offset + done}")
+            break  # end of file inside the last page
         done += n
+    if start + done < offset + nbytes:
+        raise GGUFLoadError(f"Short GGUF read at byte {start + done}")
+    head = offset - start
+    return buf[head : head + nbytes]
 
 
 def _open_uncached(path: Path) -> int:
@@ -296,10 +307,9 @@ class _Tensor:
     def data(self) -> np.ndarray:
         """The tensor's bytes, read on first use into one private buffer."""
         if self._data is None:
-            count = int(np.prod(self.raw_shape))
-            buf = np.empty(count, self.raw_dtype)
-            _pread_into(self.fd, buf, self.offset)
-            self._data = buf.reshape(self.raw_shape)
+            nbytes = int(np.prod(self.raw_shape)) * self.raw_dtype.itemsize
+            raw = _pread_aligned(self.fd, self.offset, nbytes)
+            self._data = raw.view(self.raw_dtype).reshape(self.raw_shape)
         return self._data
 
 
