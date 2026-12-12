@@ -40,7 +40,13 @@ upstream yet, built from source into a pinned environment.
   12. `thinking_token_budget` on the MLX runner, forcing the end of
      reasoning exactly as vLLM's GPU runner does (`fleet/thinking-budget`,
      off `fleet/main`);
-  13. this directory, the version suffix and one changed default:
+  13. Qwen4 MTP speculative decoding (`--speculative-config
+     '{"method":"mtp","num_speculative_tokens":3}'`): the checkpoint's MTP
+     head drafts, greedy and sampled rows are verified (rejection sampling
+     with penalties, structured output, LoRA and thinking budgets), and
+     drafting is skipped in steps with more than `VLLM_METAL_MTP_MAX_BATCH`
+     requests (default 2) (`perf/qwen4-mtp`, off `fleet/main`);
+  14. this directory, the version suffix and one changed default:
      `VLLM_METAL_REQUIRE_KV_BUDGET` is on, so a server refuses to start
      without `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
      `--num-gpu-blocks-override`. Upstream sizes the KV pool as if it had
