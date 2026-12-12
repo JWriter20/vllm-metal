@@ -224,7 +224,8 @@ transfer, and TurboQuant are unsupported. Decode runs only on GQA decode, so
 the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 
 Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
-`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`; MLX-LM-layout checkpoints such as
+`mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and from the original
+`Qwen/Qwen4-35B-A3B` weights; MLX-LM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-4bit` do not load. Pass `--max-model-len 2048` or
 less; the server refuses to start above 2,048 tokens. The checkpoint ships no
 chat template, so chat requests need `--chat-template`. Images, speculative

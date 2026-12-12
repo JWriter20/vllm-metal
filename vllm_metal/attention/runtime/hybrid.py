@@ -31,6 +31,10 @@ from vllm_metal.attention.impls.sdpa_wrapper import (
 )
 from vllm_metal.attention.patching import DEFAULT_ATTN_ATTR_NAMES, walk_and_wrap
 from vllm_metal.attention.runtime.base import PagedAttentionRuntimeBase
+from vllm_metal.attention.runtime.families.qwen4 import (
+    PLE_STATE_KIND,
+    prepare_packed_decode,
+)
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan, StateKindPlan
 from vllm_metal.attention.state import AlignStateManager
 
@@ -190,6 +194,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 *(kind.spec.layer_name for kind in state_kinds),
             ),
         )
+        if any(kind.spec is PLE_STATE_KIND for kind in state_kinds):
+            prepare_packed_decode(model)
         for kind, state_cache in zip(state_kinds, self.state_caches, strict=True):
             patched += walk_and_wrap(
                 model,

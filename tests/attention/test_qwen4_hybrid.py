@@ -37,6 +37,7 @@ from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.attention.runtime.families.qwen4 import (
     PLE_STATE_KIND,
     QWEN4_FAMILY,
+    prepare_packed_decode,
 )
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 
@@ -451,3 +452,30 @@ class TestQwen4Runtime:
         assert isinstance(model.layers[3].self_attn, SDPAPagedAttentionWrapper)
         assert ple_cache.conv_states[0].shape[1:] == (9, 64)
         assert ple_cache.recurrent_states[0].shape[1:] == (2,)
+
+
+class TestPackedDecodeRows:
+    def test_decode_rows_fold_into_one_call_per_block(self, monkeypatch) -> None:
+        """mlx-vlm runs a short ``(1, L)`` block once per position, and a lone
+        token through an unpaged forward; packed decode rows take neither."""
+        import mlx_vlm.models.linear as mlx_vlm_linear
+
+        monkeypatch.setattr(mlx_vlm_linear, "tokenwise", mlx_vlm_linear.tokenwise)
+        language_model = _tiny_qwen4_model().language_model
+        assert language_model._supports_batch_invariant_decode()
+
+        prepare_packed_decode(language_model)
+
+        assert not language_model._supports_batch_invariant_decode()
+        shapes = []
+
+        def operation(x: mx.array, indices: mx.array) -> tuple[mx.array, mx.array]:
+            shapes.append((x.shape, indices.shape))
+            return x * 2, indices + 1
+
+        x = mx.arange(24, dtype=mx.float32).reshape(1, 6, 4)
+        indices = mx.arange(12).reshape(1, 6, 2)
+        doubled, shifted = mlx_vlm_linear.tokenwise(operation, x, indices)
+        assert shapes == [((6, 1, 4), (6, 1, 2))]
+        np.testing.assert_array_equal(np.array(doubled), np.array(x) * 2)
+        np.testing.assert_array_equal(np.array(shifted), np.array(indices) + 1)
