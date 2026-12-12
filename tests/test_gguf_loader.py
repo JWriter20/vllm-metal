@@ -38,7 +38,6 @@ from vllm_metal.gguf.adapter import GGUFModelAdapter
 from vllm_metal.gguf.loader import GGUFLoadError, GGUFModelLoader
 from vllm_metal.gguf.mlx_native import AFFINE_GGUF_TYPES, GGUFMLXQuantizedTensor
 from vllm_metal.gguf.raw_block import (
-    RAW_KERNEL_GGUF_TYPES,
     GGUFRawBlockTensor,
 )
 from vllm_metal.gguf.source import GGUFLoadSource
@@ -217,9 +216,7 @@ def _file_quant_tensor(
     logical = tuple(int(dim) for dim in reversed(tensor.shape))
     data = tensor.data.reshape(-1)
     if tensor.tensor_type in AFFINE_GGUF_TYPES:
-        return GGUFMLXQuantizedTensor.from_raw_blocks(
-            data, logical, tensor.tensor_type
-        )
+        return GGUFMLXQuantizedTensor.from_raw_blocks(data, logical, tensor.tensor_type)
     return GGUFRawBlockTensor.from_raw_blocks(data, logical, tensor.tensor_type)
 
 
