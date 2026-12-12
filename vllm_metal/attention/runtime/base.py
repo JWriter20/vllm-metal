@@ -34,6 +34,13 @@ class PagedAttentionRuntimeBase:
     # (not AttributeError) even for instances built via ``__new__``.
     _cache: Any = None
 
+    # Feed a decode-only step to the model as a batch of one-token rows,
+    # ``(N, 1)``, rather than one packed row ``(1, N)``. For model code that
+    # treats a short ``(1, N)`` input as one sequence's block of N positions
+    # and takes a slower, position-exact path for it (mlx-vlm's Qwen4). The
+    # runtime's wrappers must accept ``(N, 1, D)`` hidden states.
+    decode_rows_as_batch: bool = False
+
     def _require_initialized(self, caller: str) -> Any:
         if self._cache is None:
             raise RuntimeError(f"{caller}() called before initialize()")

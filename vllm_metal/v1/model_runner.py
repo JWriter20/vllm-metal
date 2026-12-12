@@ -12,7 +12,7 @@ Key contracts:
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
 
@@ -923,6 +923,24 @@ class MetalModelRunner:
         capture: dict[str, Any] = (
             {"aux_capture": self._aux_capture} if self._aux_capture is not None else {}
         )
+        ctx = get_context()
+        if (
+            getattr(self._paged_attention_runtime, "decode_rows_as_batch", False)
+            and ctx is not None
+            and not capture
+            and not collect_hidden_states
+            and logits_indices is None
+            and input_ids.shape[0] == 1
+            and input_ids.shape[1] > 1
+            and ctx.num_decode_requests == ctx.num_decode_tokens == input_ids.shape[1]
+        ):
+            # Decode-only step: one row per request.
+            output = self._model_adapter.target_forward(
+                self._forward_model, input_ids.reshape(-1, 1), cache=cache
+            )
+            return replace(
+                output, logits=output.logits.reshape(1, input_ids.shape[1], -1)
+            )
         return self._model_adapter.target_forward(
             self._forward_model,
             input_ids,

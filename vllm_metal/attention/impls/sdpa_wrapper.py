@@ -203,6 +203,12 @@ class SDPAPagedAttentionWrapper(nn.Module):
         has_shared_kv = "shared_kv" in kwargs
         shared_kv = kwargs.get("shared_kv")
 
+        # A decode-only step may arrive as a batch of rows, ``(N, 1, D)``
+        # (``decode_rows_as_batch``); the paged path works on packed rows.
+        batch_rows = x.shape[0] > 1
+        if batch_rows:
+            x = x.reshape(1, x.shape[0], -1)
+
         output, kv_pair = sdpa_forward(
             inner,
             x,
@@ -221,6 +227,8 @@ class SDPAPagedAttentionWrapper(nn.Module):
         if has_shared_kv:
             return (output, kv_pair, kwargs.get("offset", 0))
 
+        if batch_rows:
+            output = output.reshape(-1, 1, output.shape[-1])
         return output
 
     def _call_llama4_scaled(

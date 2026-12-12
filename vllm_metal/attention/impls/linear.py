@@ -151,6 +151,10 @@ class GDNPagedAttentionWrapper(nn.Module):
             # GDN is recurrent — does not use position_ids; drop it.
             return self._inner(x, mask=mask, cache=cache)
 
+        # A decode-only step may arrive as a batch of rows, ``(N, 1, D)``.
+        batch_rows = x.shape[0] > 1
+        if batch_rows:
+            x = x.reshape(1, x.shape[0], -1)
         state = self._prepare_gdn_forward_state(x, ctx)
         if state.is_spec_verify and not self._lazy_kernels_enabled():
             raise NotImplementedError(
@@ -166,7 +170,10 @@ class GDNPagedAttentionWrapper(nn.Module):
         y_flat = self._run_recurrent(q, k, v, g, beta, state)
         if state.is_spec_verify:
             self._stash_spec_verify(state, mixed_qkv, q, k, v, g, beta)
-        return self._project_output(y_flat, z, state)
+        output = self._project_output(y_flat, z, state)
+        if batch_rows:
+            output = output.reshape(-1, 1, output.shape[-1])
+        return output
 
     def _stash_spec_verify(
         self,

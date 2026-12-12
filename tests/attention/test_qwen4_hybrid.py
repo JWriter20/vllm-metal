@@ -14,7 +14,8 @@ import pytest
 import torch
 from mlx.utils import tree_map
 from mlx_vlm.models.cache import ArraysCache
-from mlx_vlm.models.qwen4_exp.language import Qwen4ExpPLELayer
+from mlx_vlm.models.qwen4_exp.language import Qwen4ExpPLELayer, ShardedEmbedding
+from mlx_vlm.models.qwen4_exp.ple_storage import OffloadedNGramEmbedding
 from mlx_vlm.models.qwen4_moe.config import TextConfig
 from mlx_vlm.utils import get_model_and_args, update_module_configs
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
@@ -31,7 +32,7 @@ from vllm_metal.attention.context import (
 )
 from vllm_metal.attention.impls import qsa
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
-from vllm_metal.attention.impls.ple import PLEPagedWrapper
+from vllm_metal.attention.impls.ple import PLEPagedWrapper, _merge_resident_shards
 from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
@@ -202,17 +203,42 @@ class TestQwen4Plan:
         assert str(excinfo.value) == expected
 
 
+def _move_shards_to_disk(table, directory) -> None:
+    """Stand in for a floating-point checkpoint, whose table stays on disk."""
+    for index, shard in enumerate(table.shards):
+        rows = np.array(shard.weight)
+        path = directory / f"shard{index}.bin"
+        rows.tofile(path)
+        table.shards[index] = OffloadedNGramEmbedding(
+            shard.weight,
+            path,
+            {"dtype": "F32", "data_offsets": [0, rows.nbytes], "shape": rows.shape},
+            0,
+        )
+
+
 class TestPLEPagedWrapper:
-    def test_packed_steps_match_native_per_request_caches(self) -> None:
+    @pytest.mark.parametrize("table", ["in-memory", "on-disk", "on-disk-no-store"])
+    def test_packed_steps_match_native_per_request_caches(
+        self, tmp_path, table
+    ) -> None:
         # Request 0 prefills five tokens, request 1 three (one is EOS); both then
         # decode one token, and request 1 prefills a second chunk while request 0
         # decodes, covering the per-request and the batched decode paths.
+        # An in-memory table becomes one lazily gathered array; one on disk is
+        # read with ids hashed on the host, from the request's last tokens
+        # kept there or, without that store, from its state rows.
         steps = [
             [[3, 7, 11, 13, 17], [19, EOS, 23]],
             [[29], [31]],
             [[37], [41, 43]],
+            [[EOS], [47]],
+            [[53], [59]],
         ]
         layer = _tiny_ple_layer()
+        if table != "in-memory":
+            _move_shards_to_disk(layer.ple_embedding.ngram_embedding, tmp_path)
+        host_contexts = {} if table == "on-disk" else None
         width = 64
         hidden = [
             [mx.random.normal((1, len(ids), width)) for ids in step] for step in steps
@@ -247,6 +273,8 @@ class TestPLEPagedWrapper:
                     offsets=list(offsets),
                     cu_seqlens=[0, *np.cumsum(lengths).tolist()],
                     state_slot_mapping=[0, 1],
+                    request_ids=["a", "b"],
+                    ple_host_contexts=host_contexts,
                 )
             )
             try:
@@ -264,6 +292,24 @@ class TestPLEPagedWrapper:
 
         for got, want in zip(actual, expected, strict=True):
             np.testing.assert_allclose(np.array(got), np.array(want), atol=1e-6)
+        if host_contexts is not None:
+            assert host_contexts[("a", 0)][0] == offsets[0]
+            assert host_contexts[("a", 0)][1].tolist() == [EOS, 53]
+
+    def test_quantized_shards_merge_into_one_table(self) -> None:
+        table = ShardedEmbedding(101, 32, 2)
+        table.shards = [
+            nn.QuantizedEmbedding.from_embedding(shard, group_size=32, bits=4)
+            for shard in table.shards
+        ]
+        ids = mx.array([[0, 1, table.shard_offsets[1] - 1, table.shard_offsets[1]]])
+        ids = mx.concatenate([ids, ids[:, ::-1] * 0 + table.shard_offsets[-1] - 1])
+        expected = np.array(table(ids))
+
+        assert _merge_resident_shards(table)
+
+        assert not table.shards
+        np.testing.assert_array_equal(np.array(table(ids)), expected)
 
     def test_paged_requests_match_mlx_vlm_through_chunks_decode_and_reuse(
         self,
@@ -546,12 +592,21 @@ class TestQSAPaged:
             )
             set_context(ctx)
             try:
+                input_ids = mx.array([[t for segment in segments for t in segment]])
+                # The runner feeds a decode-only step as one row per request.
+                batch_rows = runtime.decode_rows_as_batch and num_decode == len(
+                    positions
+                )
+                if batch_rows:
+                    input_ids = input_ids.reshape(-1, 1)
                 logits = paged_lm.lm_head(
                     paged_lm.model(
-                        mx.array([[t for segment in segments for t in segment]]),
+                        input_ids,
                         cache=[OffsetCache(max(ctx.offsets)) for _ in range(8)],
                     )
                 )
+                if batch_rows:
+                    logits = logits.reshape(1, len(positions), -1)
                 outputs = [logits]
                 runtime.extend_forward_eval_outputs(outputs)
                 mx.eval(*outputs)

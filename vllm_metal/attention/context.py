@@ -165,6 +165,10 @@ class PagedAttentionContext:
     # QSA: per ``(request id, KV group)``, the pages of the request's dense
     # range whose block keys are stored already.
     qsa_backfilled: dict[tuple[str, int | None], bytes] | None = None
+    # Qwen4 n-gram embedding: each request's last token ids per ``(request
+    # id, state cache index)`` as ``(offset they are valid at, ids)``, kept on
+    # the host by the runtime so the lookup needs no GPU round trip.
+    ple_host_contexts: dict[tuple[str, int], Any] | None = None
     # Per-row Llama 4 query scale memo keyed by (beta, original_max); every
     # scaled layer of this forward shares it (``impls.sdpa.llama4_query_scale``).
     llama4_query_scales: dict[tuple[float, int], Any] = field(default_factory=dict)

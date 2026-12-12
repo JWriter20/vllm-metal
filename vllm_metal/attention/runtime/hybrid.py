@@ -16,6 +16,7 @@ import mlx.nn as nn
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, MLAAttentionSpec
 
+import vllm_metal.envs as envs
 from vllm_metal.attention.caches.kv_cache import MetalPagedKVCache
 from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
@@ -58,6 +59,8 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         # QSA: dense-range pages whose block keys are stored already, per
         # (request id, KV group).
         self._qsa_backfilled: dict[tuple[str, int | None], bytes] = {}
+        # Qwen4 PLE: last token ids per (request id, state cache index).
+        self._ple_host_contexts: dict[tuple[str, int], Any] = {}
         state_family = self._hybrid_plan.family
         if prefix_caching and not state_family.supports_prefix_caching:
             raise NotImplementedError(
@@ -205,6 +208,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
         if any(kind.spec is PLE_STATE_KIND for kind in state_kinds):
             prepare_packed_decode(model)
+            self.decode_rows_as_batch = envs.VLLM_METAL_QWEN4_BATCH_DECODE
         for kind, state_cache in zip(state_kinds, self.state_caches, strict=True):
             patched += walk_and_wrap(
                 model,
@@ -289,6 +293,7 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         )
         ctx.request_ids = req_ids
         ctx.qsa_backfilled = self._qsa_backfilled
+        ctx.ple_host_contexts = self._ple_host_contexts
 
     def extend_forward_eval_outputs(self, outputs: list[mx.array]) -> None:
         self.storage.depend(outputs)
@@ -297,14 +302,16 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
 
     def release_requests(self, req_ids: set[str]) -> None:
         self.state_manager.release_requests(req_ids)
-        for key in [k for k in self._qsa_backfilled if k[0] in req_ids]:
-            del self._qsa_backfilled[key]
+        for store in (self._qsa_backfilled, self._ple_host_contexts):
+            for key in [k for k in store if k[0] in req_ids]:
+                del store[key]
 
     def materialize_pending_state(self) -> None:
         self.state_manager.materialize_pending_state()
 
     def release_kv_memory(self) -> None:
         self._qsa_backfilled.clear()
+        self._ple_host_contexts.clear()
         self.state_manager.discard_pending_state()
         self.storage.release()
 

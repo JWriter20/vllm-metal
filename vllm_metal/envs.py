@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     VLLM_METAL_GDN_LAZY_KERNELS: bool = True
     VLLM_METAL_GGUF_FAST_QMV: bool = True
     VLLM_METAL_DECODE_PIPELINE: bool = True
+    VLLM_METAL_QWEN4_BATCH_DECODE: bool = True
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_MLA_KERNEL: bool = False
@@ -168,6 +169,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # next graph build and submit overlap the in-flight GPU forward.
     # Set to "0" to force synchronous sampling.
     "VLLM_METAL_DECODE_PIPELINE": _bool("VLLM_METAL_DECODE_PIPELINE", True),
+    # Qwen4: feed a decode-only step to the model as N one-token rows rather
+    # than one row of N tokens, which mlx-vlm's layers treat as one sequence's
+    # block and run on a slower, position-exact path (default on). Set to "0"
+    # to restore the packed row.
+    "VLLM_METAL_QWEN4_BATCH_DECODE": _bool("VLLM_METAL_QWEN4_BATCH_DECODE", True),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
     # elementwise glue. Bitwise-identical on the quantized serving path;
