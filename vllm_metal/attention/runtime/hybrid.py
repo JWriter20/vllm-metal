@@ -22,11 +22,11 @@ from vllm_metal.attention.caches.mla_cache import MLAPagedLatentCache
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.caches.storage import KVCacheStorage
 from vllm_metal.attention.context import PagedAttentionContext
+from vllm_metal.attention.impls import qwen4_fast
 from vllm_metal.attention.impls.mla import (
     MLAPagedAttentionWrapper,
     is_mla_attention,
 )
-from vllm_metal.attention.impls import qwen4_fast
 from vllm_metal.attention.impls.qsa import is_qsa
 from vllm_metal.attention.impls.sdpa import is_sdpa
 from vllm_metal.attention.impls.sdpa_wrapper import (

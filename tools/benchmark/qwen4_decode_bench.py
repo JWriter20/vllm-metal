@@ -34,8 +34,8 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
-from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.impls import qwen4_fast
+from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 
 # Graph nodes that read or reshape a buffer without launching a kernel.
@@ -239,9 +239,9 @@ def run_decode(
         totals.append(out["total"])
         builds.append(out["build"])
         tokens = out["tokens"]
-    nodes = harness.step(
-        requests, [[t] for t in tokens], decode=True, want_nodes=True
-    )["nodes"]
+    nodes = harness.step(requests, [[t] for t in tokens], decode=True, want_nodes=True)[
+        "nodes"
+    ]
     harness.release(requests)
     warm = sorted(totals[min(20, steps // 2) :])
     return {

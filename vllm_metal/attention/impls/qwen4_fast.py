@@ -821,15 +821,15 @@ class _MoE:
                 f"q4_expert_act_{k}_{h}_{self.inter}_{egs}",
                 ["x", "inds", "gw", "gs", "gb", "uw", "us", "ub"],
                 ["act"],
-                consts + f"const uint I = {self.inter}; const uint GS = {egs};"
+                consts
+                + f"const uint I = {self.inter}; const uint GS = {egs};"
                 + _EXPERT_ACT,
             )
             self.shared_act = _kernel(
                 f"q4_shared_act_{h}_{self.shared_inter}_{gs}_{ggs}",
                 ["x", "w", "ws", "wb", "gw", "gs", "gb"],
                 ["act", "sg"],
-                consts
-                + f"const uint I = {self.shared_inter}; const uint GS = {gs}; "
+                consts + f"const uint I = {self.shared_inter}; const uint GS = {gs}; "
                 f"const uint GGS = {ggs};" + _SHARED_ACT,
             )
             self.moe_out = _kernel(
@@ -851,8 +851,7 @@ class _MoE:
                     "inj",
                 ],
                 ["o"],
-                consts
-                + f"const uint I = {self.inter}; const uint DGS = {dgs}; "
+                consts + f"const uint I = {self.inter}; const uint DGS = {dgs}; "
                 f"const uint SI = {self.shared_inter}; "
                 f"const uint GS = {down.group_size};" + _MOE_OUT,
             )
@@ -861,7 +860,8 @@ class _MoE:
     def supported(module: Any) -> bool:
         switch = getattr(module, "switch_mlp", None)
         projections = [
-            getattr(switch, name, None) for name in ("gate_proj", "up_proj", "down_proj")
+            getattr(switch, name, None)
+            for name in ("gate_proj", "up_proj", "down_proj")
         ]
         if any(
             type(p).__name__ != "QuantizedSwitchLinear"
@@ -928,7 +928,11 @@ class _MoE:
             and rows <= _MOE_FUSED_MAX_ROWS
             and module.gate.weight.dtype == dtype
             and not _lora_parts(
-                (shared_expert.gate_proj, shared_expert.up_proj, shared_expert.down_proj)
+                (
+                    shared_expert.gate_proj,
+                    shared_expert.up_proj,
+                    shared_expert.down_proj,
+                )
             )
         )
         if fused:
@@ -1219,7 +1223,9 @@ def fast_layer_call(
         else None
     )
     if plan is None:
-        return reference_call(layer, hidden_states, input_ids, mask, cache, position_ids)
+        return reference_call(
+            layer, hidden_states, input_ids, mask, cache, position_ids
+        )
     if "ple" in layer:
         hidden_states = hidden_states + layer.ple(hidden_states, input_ids, cache, mask)
     mixed, inj = plan.attn_residual(hidden_states)
@@ -1276,7 +1282,13 @@ def _fast_layer_class(cls: type) -> type:
             position_ids: Any,
         ) -> mx.array:
             return fast_layer_call(
-                self, reference_call, hidden_states, input_ids, mask, cache, position_ids
+                self,
+                reference_call,
+                hidden_states,
+                input_ids,
+                mask,
+                cache,
+                position_ids,
             )
 
         fast = _fast_classes[cls] = type(
