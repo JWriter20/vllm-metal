@@ -211,9 +211,6 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
         if any(kind.spec is PLE_STATE_KIND for kind in state_kinds):
             prepare_packed_decode(model)
             self.decode_rows_as_batch = envs.VLLM_METAL_QWEN4_BATCH_DECODE
-            if envs.VLLM_METAL_QWEN4_FAST_DECODE and self.decode_rows_as_batch:
-                qwen4_fast.install(model)
-                qwen4_fast.set_enabled(True)
         for kind, state_cache in zip(state_kinds, self.state_caches, strict=True):
             patched += walk_and_wrap(
                 model,
@@ -223,6 +220,12 @@ class HybridPagedAttentionRuntime(PagedAttentionRuntimeBase):
                 # still find Bailing's KDA, which sits under ``attention``.
                 attr_names=(kind.spec.layer_name, *DEFAULT_ATTN_ATTR_NAMES),
             )
+        if envs.VLLM_METAL_QWEN4_FAST_DECODE and self.decode_rows_as_batch:
+            # Qwen4 only: no other family sets ``decode_rows_as_batch``.
+            layers = qwen4_fast.install(model)
+            qwen4_fast.set_enabled(True)
+            qwen4_fast.set_check(envs.VLLM_METAL_QWEN4_FAST_DECODE_CHECK)
+            logger.info("Qwen4 fast decode path on for %d layers", layers)
         return patched
 
     def _wrap_state_module(

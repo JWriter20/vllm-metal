@@ -27,10 +27,16 @@ class PunicaWrapperMLX:
         self._token_indices_by_slot: tuple[tuple[int, mx.array], ...] = ()
         self._num_tokens = 0
         self._no_lora = True
+        self._active_slots: tuple[int, ...] = ()
 
     @property
     def no_lora(self) -> bool:
         return self._no_lora
+
+    @property
+    def active_slots(self) -> tuple[int, ...]:
+        """Adapter slots that some token of the current step uses."""
+        return self._active_slots
 
     def update_metadata(
         self, mapping: LoRAMapping, lora_index_to_id: list[int | None]
@@ -73,6 +79,7 @@ class PunicaWrapperMLX:
                 for slot, indices in sorted(token_indices_by_slot.items())
             )
         self._no_lora = not active_slots
+        self._active_slots = tuple(sorted(active_slots))
 
     @contextmanager
     def rows(self, start: int, end: int) -> Iterator[None]:

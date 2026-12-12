@@ -23,6 +23,12 @@ from tests.stub_runner import initialize_hybrid_runtime
 from vllm_metal.attention.impls import qwen4_fast
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
+from vllm_metal.v1.lora import (
+    LoRAMapping,
+    MLXQuantizedLinearWithLoRA,
+    PunicaWrapperMLX,
+)
+from vllm_metal.v1.lora.layers import MLXLinearWithLoRA
 
 pytestmark = pytest.mark.skipif(
     not mx.metal.is_available(), reason="the fast path is Metal kernels"
@@ -98,18 +104,24 @@ def layer():
     return _small_quantized_model().language_model.model.layers[0]
 
 
+def _run_residual(residual: qwen4_fast._Residual, tier: str, x: mx.array):
+    linears = qwen4_fast._residual_linears(residual.module)
+    if tier == "fused":
+        return residual.fused(x)
+    return residual.glue(x, linears, qwen4_fast._lora_parts(linears))
+
+
 @pytest.mark.parametrize("rows", [1, 5])
-@pytest.mark.parametrize(
-    "residual", [qwen4_fast._GatedResidual, qwen4_fast._FusedResidual]
-)
-def test_gated_residual_matches_reference(layer, rows, residual) -> None:
+@pytest.mark.parametrize("tier", ["glue", "fused"])
+def test_gated_residual_matches_reference(layer, rows, tier) -> None:
     module = layer.attn_hyper_connection
-    assert residual.supported(module)
+    residual = qwen4_fast._Residual(module, module.hc_norm.eps)
+    assert residual.fused is not None
     mx.random.seed(rows)
     x = (2 * mx.random.normal((rows, 1, 1024))).astype(mx.bfloat16)
     want_mixed, _, want_gate = module(x)
 
-    mixed, inj = residual(module, module.hc_norm.eps)(x)
+    mixed, inj = _run_residual(residual, tier, x)
 
     _assert_close(mixed, want_mixed, steps=2)
     gate = 2 * mx.sigmoid(inj.astype(mx.float32) / module.hc_count)
@@ -153,6 +165,102 @@ def test_moe_block_matches_reference(layer, rows, fused) -> None:
     _assert_close(got, want, steps=3)
 
 
+ADAPTER_EVERYWHERE, ADAPTER_SHARED_EXPERT = 11, 12
+
+
+def _wrap_with_adapters(layer) -> PunicaWrapperMLX:
+    """Wrap every linear of ``layer`` as a served model has them.
+
+    One adapter has weights on every linear, the other only on the shared
+    expert, like the production adapters, which leave the residuals alone.
+    """
+    punica = PunicaWrapperMLX(max_num_batched_tokens=16, max_batches=16, max_loras=2)
+    mx.random.seed(21)
+
+    def wrap(path: str, module: nn.Module) -> None:
+        for name, child in list(module.children().items()):
+            if not isinstance(child, nn.Module):
+                continue
+            child_path = f"{path}.{name}"
+            if isinstance(child, nn.QuantizedLinear):
+                wrapped = MLXQuantizedLinearWithLoRA(child, 2, 4, mx.bfloat16)
+            elif type(child) is nn.Linear:
+                wrapped = MLXLinearWithLoRA(child, 2, 4, mx.bfloat16)
+            else:
+                wrap(child_path, child)
+                continue
+            wrapped.set_mapping(punica)
+            slots = [0] + ([1] if "shared_expert." in child_path else [])
+            for slot in slots:
+                wrapped.set_lora(
+                    slot,
+                    0.3 * mx.random.normal((4, wrapped.input_size)),
+                    0.3 * mx.random.normal((wrapped.output_size, 4)),
+                )
+            module[name] = wrapped
+
+    wrap("layer", layer)
+    return punica
+
+
+def _use_adapters(punica: PunicaWrapperMLX, rows: tuple[int, ...]) -> None:
+    punica.update_metadata(
+        LoRAMapping(index_mapping=rows, prompt_mapping=rows),
+        lora_index_to_id=[ADAPTER_EVERYWHERE, ADAPTER_SHARED_EXPERT],
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "residual_fused", "moe_fused"),
+    [
+        ((0, 0, 0), True, True),
+        ((ADAPTER_SHARED_EXPERT, 0, ADAPTER_SHARED_EXPERT), True, False),
+        ((ADAPTER_EVERYWHERE, 0, ADAPTER_SHARED_EXPERT, ADAPTER_EVERYWHERE), False, False),
+        ((ADAPTER_EVERYWHERE,), False, False),
+    ],
+)
+def test_blocks_add_each_rows_adapter(rows, residual_fused, moe_fused) -> None:
+    """Rows of one step may use different adapters or none: a block leaves
+    its fused tier exactly when one of the step's adapters has weights on it,
+    and either way matches the wrapped reference modules."""
+    layer = _small_quantized_model().language_model.model.layers[0]
+    punica = _wrap_with_adapters(layer)
+    _use_adapters(punica, rows)
+    module = layer.attn_hyper_connection
+    residual = qwen4_fast._Residual(module, module.hc_norm.eps)
+    moe = qwen4_fast._MoE(layer.mlp, 4)
+    assert residual.fused is not None and moe.fused
+    mx.random.seed(31)
+    hyper = (2 * mx.random.normal((len(rows), 1, 1024))).astype(mx.bfloat16)
+    x = mx.random.normal((len(rows), 1, 256)).astype(mx.bfloat16)
+    inj = mx.random.normal((len(rows), 4)).astype(mx.bfloat16)
+
+    linears = qwen4_fast._residual_linears(module)
+    assert qwen4_fast._lora_parts((*linears, module.input_mix_weight_up)) != (
+        residual_fused
+    )
+    shared = layer.mlp.shared_expert
+    assert qwen4_fast._lora_parts((shared.gate_proj, shared.down_proj)) != moe_fused
+    want_mixed, _, want_gate = module(hyper)
+    mixed, got_inj = residual(hyper)
+    _assert_close(mixed, want_mixed, steps=2)
+    _assert_close(2 * mx.sigmoid(got_inj.astype(mx.float32) / 4), want_gate, steps=2)
+
+    gate = 2 * mx.sigmoid(inj / 4)
+    want = hyper + (layer.mlp(x)[..., None, :] * gate[:, None, :, None]).reshape(
+        hyper.shape
+    )
+    _assert_close(moe(x, hyper, inj), want, steps=3)
+    if len(rows) > 1 and rows[0] != rows[1]:
+        # The adapter did change its rows, and only those.
+        _use_adapters(punica, (0,) * len(rows))
+        plain = np.array(layer.mlp(x).astype(mx.float32))
+        _use_adapters(punica, rows)
+        with_adapter = np.array(layer.mlp(x).astype(mx.float32))
+        assert not np.allclose(plain[0], with_adapter[0], atol=1e-3)
+        np.testing.assert_array_equal(plain[1], with_adapter[1])
+
+
 def _paged_models():
     paged = _small_quantized_model()
     reference = _small_quantized_model()
@@ -167,13 +275,17 @@ def _paged_models():
         runtime, 64, block_size=16, num_kv_heads=2, head_dim=64, index_key_dim=32
     )
     runtime.patch_model(paged_lm.model)
-    qwen4_fast.install(paged_lm.model)
     return runtime, reference.language_model, paged_lm
 
 
 def _decode_logits(fast: bool, *, check_plans: bool = True) -> list[np.ndarray]:
-    runtime, reference_lm, paged_lm = _paged_models()
-    qwen4_fast.set_enabled(fast)
+    with pytest.MonkeyPatch.context() as patch:
+        if fast:
+            patch.setenv("VLLM_METAL_QWEN4_FAST_DECODE", "1")
+        runtime, reference_lm, paged_lm = _paged_models()
+    assert qwen4_fast.enabled() == fast
+    layer_class = type(paged_lm.model.layers[0])
+    assert getattr(layer_class, "_q4_fast", False) == fast
     try:
         requests = ("a", "b", "c")
         num_kv_groups = len(runtime.kv_scheduler_group_indices())
@@ -206,10 +318,11 @@ def _decode_logits(fast: bool, *, check_plans: bool = True) -> list[np.ndarray]:
         if fast and check_plans:
             for decoder_layer in paged_lm.model.layers:
                 plan = decoder_layer.__dict__["_q4_fast_plan"]
-                assert isinstance(plan.attn_residual, qwen4_fast._FusedResidual)
+                assert plan.attn_residual.fused is not None
                 assert plan.moe.fused
                 if decoder_layer.is_linear:
-                    assert decoder_layer.linear_attn._q4_fast_plan is not None
+                    gdn = decoder_layer.linear_attn.__dict__["_q4_fast_gdn"]
+                    assert isinstance(gdn, qwen4_fast._GDNPlan)
         return actual
     finally:
         qwen4_fast.set_enabled(False)

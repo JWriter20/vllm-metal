@@ -24,8 +24,12 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
+from vllm.logger import init_logger
+
 from vllm_metal.attention.patching import find_layers
 from vllm_metal.v1.lora.layers import _LoRALinearBase
+
+logger = init_logger(__name__)
 
 _enabled = False
 
@@ -547,12 +551,24 @@ class _MergedLinear:
 
 
 def _lora_parts(modules: tuple[Any, ...]) -> bool:
-    """Whether any of the linears carries an adapter delta on this step."""
+    """Whether any of the linears carries an adapter delta on this step.
+
+    Every linear of a served model is wrapped once adapters are enabled, but
+    an adapter holds weights only for the modules it targets: a wrapped module
+    whose rank is zero for each of the step's adapters adds nothing.
+    """
     for module in modules:
         if isinstance(module, _LoRALinearBase):
             wrapper = module.punica_wrapper
-            if wrapper is not None and not wrapper.no_lora:
+            if wrapper is None or wrapper.no_lora:
+                continue
+            slots = getattr(wrapper, "active_slots", None)
+            if slots is None:
                 return True
+            ranks = module._lora_ranks
+            for slot in slots:
+                if ranks[slot]:
+                    return True
     return False
 
 
@@ -562,7 +578,7 @@ def _with_lora(
     """Add each wrapped linear's adapter delta on its slice of ``y``."""
     parts = []
     for module, start, end in zip(
-        modules, merged.bounds, merged.bounds[1:], strict=True
+        modules, merged.bounds[:-1], merged.bounds[1:], strict=True
     ):
         part = y[..., start:end]
         if isinstance(module, _LoRALinearBase):
@@ -571,18 +587,25 @@ def _with_lora(
     return mx.concatenate(parts, axis=-1)
 
 
+def _residual_linears(module: Any) -> tuple[Any, ...]:
+    linears = [module.input_mix_weight_down]
+    if "block_inject_weight" in module:
+        linears.append(module.block_inject_weight)
+    return tuple(linears)
+
+
 class _GatedResidual:
-    """Stream norm, low-rank stream mixing and the injection logits."""
+    """Stream norm, low-rank stream mixing and the injection logits.
+
+    Keeps MLX's matmuls, so adapter deltas can be added, and fuses the rest.
+    """
 
     def __init__(self, module: Any, eps: float) -> None:
         self.module = module
         self.hc_count = module.hc_count
         self.hidden = module.hidden_size
         self.has_inject = "block_inject_weight" in module
-        linears = [module.input_mix_weight_down]
-        if self.has_inject:
-            linears.append(module.block_inject_weight)
-        self.merged = _MergedLinear(*linears)
+        self.merged = _MergedLinear(*_residual_linears(module))
         self.rank = self.merged.bounds[1]
         c, h = self.hc_count, self.hidden
         consts = f"const uint H = {h}; const uint C = {c}; const uint D = {c * h};"
@@ -599,16 +622,15 @@ class _GatedResidual:
 
     @staticmethod
     def supported(module: Any) -> bool:
-        linears = [module.input_mix_weight_down]
-        if "block_inject_weight" in module:
-            linears.append(module.block_inject_weight)
         return (
-            _mergeable(*linears)
-            and isinstance(module.input_mix_weight_up, nn.QuantizedLinear)
+            _mergeable(*_residual_linears(module))
+            and isinstance(_base(module.input_mix_weight_up), nn.QuantizedLinear)
             and module.hidden_size % 32 == 0
         )
 
-    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array | None]:
+    def __call__(
+        self, x: mx.array, linears: tuple[Any, ...], lora: bool
+    ) -> tuple[mx.array, mx.array | None]:
         rows = x.shape[0]
         template = [("T", x.dtype)]
         d = self.hc_count * self.hidden
@@ -621,6 +643,8 @@ class _GatedResidual:
             output_dtypes=[x.dtype],
         )[0]
         projected = self.merged(normed)
+        if lora:
+            projected = _with_lora(self.merged, linears, normed, projected)
         up = self.module.input_mix_weight_up(self.activate(projected[..., : self.rank]))
         mixed = self.mix(
             inputs=[up, normed],
@@ -636,14 +660,13 @@ class _GatedResidual:
 class _FusedResidual:
     """Gated residual in three kernels, two of which do their own 8-bit matmuls."""
 
-    def __init__(self, module: Any, eps: float) -> None:
+    def __init__(self, module: Any, eps: float, merged: _MergedLinear) -> None:
         self.module = module
         c, h = module.hc_count, module.hidden_size
         self.hc_count, self.hidden = c, h
-        down = module.input_mix_weight_down
+        down = _base(module.input_mix_weight_down)
         self.has_inject = "block_inject_weight" in module
-        linears = [down] + ([module.block_inject_weight] if self.has_inject else [])
-        self.merged = _MergedLinear(*linears)
+        self.merged = merged
         self.rank = self.merged.bounds[1]
         self.out_rows = self.merged.bounds[-1]
         self.row_blocks = -(-self.out_rows // 4)
@@ -666,7 +689,7 @@ class _FusedResidual:
             ["act", "inj"],
             consts + _RESIDUAL_DOWN,
         )
-        up_gs = module.input_mix_weight_up.group_size
+        up_gs = _base(module.input_mix_weight_up).group_size
         self.up_mix = _kernel(
             f"q4_residual_up_mix_{c}_{h}_{self.rank}_{up_gs}",
             ["act", "w", "ws", "wb", "x"],
@@ -677,10 +700,13 @@ class _FusedResidual:
 
     @staticmethod
     def supported(module: Any) -> bool:
-        down, up = module.input_mix_weight_down, module.input_mix_weight_up
+        down, up = (
+            _base(module.input_mix_weight_down),
+            _base(module.input_mix_weight_up),
+        )
         linears = [down, up]
         if "block_inject_weight" in module:
-            linears.append(module.block_inject_weight)
+            linears.append(_base(module.block_inject_weight))
         if any(
             type(m) is not nn.QuantizedLinear
             or m.bits != 8
@@ -727,7 +753,7 @@ class _FusedResidual:
             output_shapes=[(rows, self.rank), (rows, max(num_inject, 1))],
             output_dtypes=[dtype, dtype],
         )
-        up = module.input_mix_weight_up
+        up = _base(module.input_mix_weight_up)
         mixed = self.up_mix(
             inputs=[act, up.weight, up.scales, up.biases, normed],
             template=template,
@@ -739,9 +765,29 @@ class _FusedResidual:
         return mixed, (inj if self.has_inject else None)
 
 
-def _residual(module: Any, eps: float) -> Any:
-    cls = _FusedResidual if _FusedResidual.supported(module) else _GatedResidual
-    return cls(module, eps)
+class _Residual:
+    """A gated residual: fused when no adapter touches it on the step."""
+
+    def __init__(self, module: Any, eps: float) -> None:
+        self.module, self.eps = module, eps
+        self.glue = _GatedResidual(module, eps)
+        self.fused = (
+            _FusedResidual(module, eps, self.glue.merged)
+            if _FusedResidual.supported(module)
+            else None
+        )
+
+    def __call__(self, x: mx.array) -> tuple[mx.array, mx.array | None]:
+        module = self.module
+        linears = _residual_linears(module)
+        if self.glue.merged.stale(*linears):
+            self.__init__(module, self.eps)
+        lora = _lora_parts(linears)
+        if self.fused is not None and not (
+            lora or _lora_parts((module.input_mix_weight_up,))
+        ):
+            return self.fused(x)
+        return self.glue(x, linears, lora)
 
 
 class _Inject:
@@ -806,7 +852,7 @@ class _MoE:
         )
         self.fused = self._fused_supported(module)
         if self.fused:
-            sgate = module.shared_expert_gate
+            sgate = _base(module.shared_expert_gate)
             down = _base(shared.down_proj)
             gs, ggs = self.shared_gate_up.group_size, sgate.group_size
             egs, dgs = switch.gate_proj.group_size, switch.down_proj.group_size
@@ -875,14 +921,15 @@ class _MoE:
             _mergeable(shared.gate_proj, shared.up_proj)
             and isinstance(_base(shared.down_proj), nn.QuantizedLinear)
             and isinstance(_base(module.shared_expert_gate), nn.QuantizedLinear)
-            and module.shared_expert_gate.weight.shape[0] == 1
+            and _base(module.shared_expert_gate).weight.shape[0] == 1
+            and isinstance(_base(module.gate), (nn.Linear, nn.QuantizedLinear))
             and not module.training
             and bool(module.norm_topk_prob)
         )
 
     def _fused_supported(self, module: Any) -> bool:
         """Whether every matrix fits the kernels' own matmuls."""
-        router, sgate = module.gate, module.shared_expert_gate
+        router, sgate = _base(module.gate), _base(module.shared_expert_gate)
         switch = module.switch_mlp
         down = _base(module.shared_expert.down_proj)
         h, e, inter = self.hidden, self.num_experts, self.shared_inter
@@ -923,21 +970,25 @@ class _MoE:
         k = self.top_k
         shared_expert = module.shared_expert
         switch = module.switch_mlp
+        shared_modules = (shared_expert.gate_proj, shared_expert.up_proj)
+        if self.shared_gate_up.stale(*shared_modules):
+            self.__init__(module, self.hc_count)
         fused = (
             self.fused
             and rows <= _MOE_FUSED_MAX_ROWS
-            and module.gate.weight.dtype == dtype
+            and _base(module.gate).weight.dtype == dtype
             and not _lora_parts(
                 (
-                    shared_expert.gate_proj,
-                    shared_expert.up_proj,
+                    *shared_modules,
                     shared_expert.down_proj,
+                    module.gate,
+                    module.shared_expert_gate,
                 )
             )
         )
         if fused:
             logits = self.router(
-                inputs=[x, module.gate.weight],
+                inputs=[x, _base(module.gate).weight],
                 template=template,
                 grid=(32, rows * self.num_experts // 4, 1),
                 threadgroup=(32, 1, 1),
@@ -974,7 +1025,7 @@ class _MoE:
                 output_dtypes=[dtype],
             )[0]
             merged = self.shared_gate_up
-            sgate = module.shared_expert_gate
+            sgate = _base(module.shared_expert_gate)
             shared_act, shared_gate = self.shared_act(
                 inputs=[
                     x,
@@ -1021,9 +1072,6 @@ class _MoE:
         )
         routed = switch.down_proj(activated, inds)
         shared_gate_up = self.shared_gate_up(x)
-        shared_modules = (shared_expert.gate_proj, shared_expert.up_proj)
-        if self.shared_gate_up.stale(*shared_modules):
-            raise RuntimeError("Qwen4 fast decode: shared expert weights were replaced")
         if _lora_parts(shared_modules):
             shared_gate_up = _with_lora(
                 self.shared_gate_up, shared_modules, x, shared_gate_up
@@ -1097,8 +1145,15 @@ class _GDNPlan:
 
 def gdn_decode(wrapper: Any, x: mx.array, ctx: Any) -> mx.array | None:
     """Decode-only step of a paged GDN layer, or None for the reference path."""
-    plan: _GDNPlan | None = wrapper.__dict__.get("_q4_fast_plan")
-    if plan is None or not _enabled or x.dtype not in (mx.bfloat16, mx.float16):
+    if not _enabled or x.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    plan = wrapper.__dict__.get("_q4_fast_gdn", False)
+    if plan is False:
+        plan = _GDNPlan(wrapper._inner) if _GDNPlan.supported(wrapper) else None
+        object.__setattr__(wrapper, "_q4_fast_gdn", plan)
+        if plan is None:
+            logger.info("Qwen4 fast decode: GDN layer layout is not covered")
+    if plan is None:
         return None
     batch_rows = x.shape[0] > 1
     rows = x.shape[0] * x.shape[1]
@@ -1113,7 +1168,9 @@ def gdn_decode(wrapper: Any, x: mx.array, ctx: Any) -> mx.array | None:
     inner = wrapper._inner
     modules = tuple(inner[name] for name in plan.linears)
     if plan.merged.stale(*modules):
-        return None
+        plan = _GDNPlan(inner)
+        object.__setattr__(wrapper, "_q4_fast_gdn", plan)
+    _count("fast GDN")
     x = x.reshape(1, rows, -1)
     state = wrapper._prepare_gdn_forward_state(x, ctx)
     hk, hv, dk, dv, kd, vd, conv, width = plan.dims
@@ -1181,8 +1238,8 @@ class _LayerPlan:
 
     def __init__(self, layer: Any, eps: float) -> None:
         attn_hc, mlp_hc = layer.attn_hyper_connection, layer.mlp_hyper_connection
-        self.attn_residual = _residual(attn_hc, eps)
-        self.mlp_residual = _residual(mlp_hc, eps)
+        self.attn_residual = _Residual(attn_hc, eps)
+        self.mlp_residual = _Residual(mlp_hc, eps)
         self.inject = _Inject(attn_hc.hc_count, attn_hc.hidden_size)
         self.moe = _MoE(layer.mlp, attn_hc.hc_count)
 
@@ -1214,20 +1271,26 @@ def fast_layer_call(
     position_ids: Any,
 ) -> mx.array:
     """One decoder layer of a decode-only step: rows of shape ``(N, 1, C*H)``."""
-    plan = (
-        _layer_plan(layer)
-        if _enabled
-        and hidden_states.ndim == 3
-        and hidden_states.shape[1] == 1
-        and hidden_states.dtype in (mx.bfloat16, mx.float16)
-        else None
-    )
+    plan = None
+    if not _enabled:
+        pass
+    elif hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+        _count("reference: step with a prefill segment")
+    elif hidden_states.dtype not in (mx.bfloat16, mx.float16):
+        _count(f"reference: {hidden_states.dtype} activations")
+    else:
+        plan = _layer_plan(layer)
+        _count("fast" if plan is not None else "reference: unsupported weight layout")
     if plan is None:
         return reference_call(
             layer, hidden_states, input_ids, mask, cache, position_ids
         )
     if "ple" in layer:
         hidden_states = hidden_states + layer.ple(hidden_states, input_ids, cache, mask)
+    if _check:
+        return _checked_layer_call(
+            layer, plan, hidden_states, mask, cache, position_ids
+        )
     mixed, inj = plan.attn_residual(hidden_states)
     if layer.is_linear:
         branch = layer.linear_attn(mixed, mask=mask, cache=cache)
@@ -1238,6 +1301,132 @@ def fast_layer_call(
     hidden_states = plan.inject(branch, hidden_states, inj)
     mixed, inj = plan.mlp_residual(hidden_states)
     return plan.moe(mixed, hidden_states, inj)
+
+
+# Layer calls by the path they took, so that a fallback is visible in the log.
+_counts: dict[str, int] = {}
+_next_count_log = 4000
+
+
+def _count(path: str) -> None:
+    global _next_count_log
+    seen = _counts.get(path, 0)
+    _counts[path] = seen + 1
+    if not seen:
+        logger.info("Qwen4 fast decode: first layer call on path %r", path)
+    total = sum(_counts.values())
+    if total >= _next_count_log:
+        _next_count_log *= 10
+        logger.info("Qwen4 fast decode: layer calls so far %s", _counts)
+
+
+def counts() -> dict[str, int]:
+    return dict(_counts)
+
+
+_check = False
+_check_reports = 0
+
+
+def set_check(value: bool) -> None:
+    """Compare the stateless blocks with the reference modules at every call.
+
+    A diagnostic: it evaluates mid-graph, so a step takes several times longer.
+    """
+    global _check
+    _check = value
+
+
+def _route_note(moe: _MoE, x: mx.array) -> str:
+    """How the fast routing differs from the reference's for the rows of ``x``.
+
+    The reference ranks probabilities rounded to the activation dtype and
+    breaks their ties arbitrarily; the fast path ranks the logits.
+    """
+    module = moe.module
+    k = moe.top_k
+    gates = mx.softmax(module.gate(x), axis=-1, precise=True).reshape(x.shape[0], -1)
+    want = mx.argpartition(gates, kth=-k, axis=-1)[..., -k:]
+    got = moe.route(
+        inputs=[module.gate(x)],
+        template=[("T", x.dtype)],
+        grid=(x.shape[0] * moe.num_experts, 1, 1),
+        threadgroup=(moe.num_experts, 1, 1),
+        output_shapes=[(x.shape[0], 1, k), (x.shape[0], k)],
+        output_dtypes=[mx.uint32, mx.float32],
+    )[0].reshape(x.shape[0], k)
+    notes = []
+    for row, (mine, theirs, probs) in enumerate(
+        zip(got.tolist(), want.tolist(), gates.astype(mx.float32).tolist(), strict=True)
+    ):
+        only_mine, only_theirs = set(mine) - set(theirs), set(theirs) - set(mine)
+        if only_mine:
+            tied = {probs[i] for i in only_mine} == {probs[i] for i in only_theirs}
+            notes.append(
+                f"row {row}: {len(only_mine)} other experts, "
+                f"{'tied' if tied else 'NOT tied'} in rounded probability"
+            )
+    return "; ".join(notes) or "same experts"
+
+
+def _report(
+    layer: Any, name: str, got: mx.array, want: mx.array, tol: float, note: Any = None
+) -> None:
+    global _check_reports
+    want32 = want.astype(mx.float32).reshape(got.shape[0], -1)
+    diff = mx.abs(got.astype(mx.float32).reshape(want32.shape) - want32).max(axis=1)
+    scale = mx.abs(want32).max(axis=1)
+    worst = (diff / mx.maximum(scale, 1e-6)).max().item()
+    if not worst <= tol and _check_reports < 500:
+        _check_reports += 1
+        logger.warning(
+            "Qwen4 fast decode check: layer %s %s rows %d worst diff/scale %.4f "
+            "per row diff %s scale %s %s",
+            layer.__dict__.get("_q4_fast_index"),
+            name,
+            got.shape[0],
+            worst,
+            [round(v, 3) for v in diff.tolist()],
+            [round(v, 2) for v in scale.tolist()],
+            note() if note is not None else "",
+        )
+
+
+def _checked_layer_call(
+    layer: Any,
+    plan: _LayerPlan,
+    hidden_states: mx.array,
+    mask: Any,
+    cache: Any,
+    position_ids: Any,
+) -> mx.array:
+    def gate(inj: mx.array) -> mx.array:
+        return 2 * mx.sigmoid(inj.astype(mx.float32) / plan.moe.hc_count)
+
+    def injected(branch: mx.array, hyper: mx.array, weights: mx.array) -> mx.array:
+        return hyper + (branch[..., None, :] * weights[..., None]).reshape(hyper.shape)
+
+    mixed, inj = plan.attn_residual(hidden_states)
+    want_mixed, _, want_gate = layer.attn_hyper_connection(hidden_states)
+    _report(layer, "attn residual", mixed, want_mixed, 0.03)
+    _report(layer, "attn inject gate", gate(inj), want_gate, 0.03)
+    if layer.is_linear:
+        branch = layer.linear_attn(mixed, mask=mask, cache=cache)
+    else:
+        branch = layer.self_attn(
+            mixed, mask=mask, cache=cache, position_ids=position_ids
+        )
+    mx.eval(branch)
+    got = plan.inject(branch, hidden_states, inj)
+    _report(layer, "inject", got, injected(branch, hidden_states, want_gate), 0.03)
+    hidden_states = got
+    mixed, inj = plan.mlp_residual(hidden_states)
+    want_mixed, _, want_gate = layer.mlp_hyper_connection(hidden_states)
+    _report(layer, "mlp residual", mixed, want_mixed, 0.03)
+    got = plan.moe(mixed, hidden_states, inj)
+    want = injected(layer.mlp(mixed), hidden_states, want_gate)
+    _report(layer, "moe", got, want, 0.05, lambda: _route_note(plan.moe, mixed))
+    return got
 
 
 def install(model: Any) -> int:
@@ -1252,7 +1441,8 @@ def install(model: Any) -> int:
     from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 
     installed = 0
-    for layer in find_layers(model):
+    for index, layer in enumerate(find_layers(model)):
+        object.__setattr__(layer, "_q4_fast_index", index)
         cls = type(layer)
         if getattr(cls, "_q4_fast", False):
             installed += 1
@@ -1260,8 +1450,9 @@ def install(model: Any) -> int:
             layer.__class__ = _fast_layer_class(cls)
             installed += 1
         gdn = getattr(layer, "linear_attn", None)
-        if isinstance(gdn, GDNPagedAttentionWrapper) and _GDNPlan.supported(gdn):
-            object.__setattr__(gdn, "_q4_fast_plan", _GDNPlan(gdn._inner))
+        if isinstance(gdn, GDNPagedAttentionWrapper):
+            # The plan itself is built at the first decode step.
+            object.__setattr__(gdn, "_q4_fast_plan", True)
     return installed
 
 
