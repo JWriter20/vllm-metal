@@ -354,10 +354,9 @@ class TestSamplerDevicePolicy:
         "overrides",
         [
             None,
-            {"repetition_penalty": 1.1},
             {"logprobs": 1},
             {"logprob_token_ids": [1, 2]},
-            {"presence_penalty": 0.5},
+            {"logit_bias": {0: -1.0}},
             {"allowed_token_ids": [1, 2]},
         ],
     )

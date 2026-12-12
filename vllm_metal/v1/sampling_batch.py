@@ -266,6 +266,147 @@ class SamplingBatch:
             )
         )
 
+    @staticmethod
+    def row_allows_native_sync(
+        sampling_params: SamplingParams, output_length: int
+    ) -> bool:
+        """Whether the synchronous native sampler can take this row.
+
+        Wider than :meth:`params_allow_native_random`, which also has to hold
+        for a deferred step: here the row's output tokens are known and any
+        structured-output mask is already in the logits, so penalties and
+        constrained rows qualify. Rows that need sample logprobs, a logit
+        bias, an allowed-token or bad-words list, or still owe ``min_tokens``
+        stay with the torch sampler.
+        """
+        return (
+            output_length >= sampling_params.min_tokens
+            and sampling_params.num_logprobs is None
+            and not sampling_params.allowed_token_ids
+            and not sampling_params.bad_words_token_ids
+            and not sampling_params.logit_bias
+        )
+
+    @staticmethod
+    def native_penalized_logits(
+        logits_2d: mx.array,
+        sampling_params_list: Sequence[SamplingParams],
+        prompt_token_id_lists: Sequence[Sequence[int]],
+        output_token_id_lists: Sequence[Sequence[int]],
+    ) -> mx.array:
+        """Lazy float32 logits with vLLM's penalties applied on the device.
+
+        Same definition and order as ``vllm.model_executor.layers.utils
+        .apply_penalties``: the repetition penalty divides positive and
+        multiplies negative logits of every token seen in the prompt or the
+        output, then the frequency penalty times the output count and the
+        presence penalty are subtracted. Only the seen tokens are touched, so
+        the cost follows the number of distinct seen tokens, not the
+        vocabulary.
+        """
+        values = logits_2d.astype(mx.float32)
+        vocab_size = logits_2d.shape[1]
+        rows: list[tuple[list[int], list[float], list[float], list[float]]] = []
+        width = 0
+        for sp, prompt_ids, output_ids in zip(
+            sampling_params_list,
+            prompt_token_id_lists,
+            output_token_id_lists,
+            strict=True,
+        ):
+            counts: dict[int, int] = {}
+            if sp.frequency_penalty != 0.0 or sp.presence_penalty != 0.0:
+                for token_id in output_ids:
+                    counts[token_id] = counts.get(token_id, 0) + 1
+            seen: Sequence[int] = ()
+            if sp.repetition_penalty != 1.0:
+                seen = list(dict.fromkeys((*prompt_ids, *output_ids)))
+            token_ids = [
+                t for t in dict.fromkeys((*seen, *counts)) if 0 <= t < vocab_size
+            ]
+            repeated = set(seen)
+            rows.append(
+                (
+                    token_ids,
+                    [
+                        sp.repetition_penalty if t in repeated else 1.0
+                        for t in token_ids
+                    ],
+                    [float(counts.get(t, 0)) for t in token_ids],
+                    [sp.presence_penalty if t in counts else 0.0 for t in token_ids],
+                )
+            )
+            width = max(width, len(token_ids))
+        if width == 0:
+            return values
+
+        def pad(column: list, neutral: float | int) -> list:
+            # A padded slot repeats the row's first entry, so the scatter
+            # writes one value per token however many slots point at it.
+            filler = column[0] if column else neutral
+            return column + [filler] * (width - len(column))
+
+        index = mx.array([pad(r[0], 0) for r in rows], dtype=mx.int32)
+        repetition = mx.array([pad(r[1], 1.0) for r in rows], dtype=mx.float32)
+        # float32 product, as torch forms it, so the result matches bit for bit.
+        frequency = (
+            mx.array([pad(r[2], 0.0) for r in rows], dtype=mx.float32)
+            * (
+                mx.array(
+                    [sp.frequency_penalty for sp in sampling_params_list],
+                    dtype=mx.float32,
+                )[:, None]
+            )
+        )
+        presence = mx.array([pad(r[3], 0.0) for r in rows], dtype=mx.float32)
+        seen_values = mx.take_along_axis(values, index, axis=-1)
+        seen_values = mx.where(
+            seen_values > 0, seen_values / repetition, seen_values * repetition
+        )
+        seen_values = seen_values - frequency
+        seen_values = seen_values - presence
+        return mx.put_along_axis(values, index, seen_values, axis=-1)
+
+    @classmethod
+    def native_sync_tokens(
+        cls,
+        logits_2d: mx.array,
+        sampling_params_list: Sequence[SamplingParams],
+        prompt_token_id_lists: Sequence[Sequence[int]],
+        output_token_id_lists: Sequence[Sequence[int]],
+        *,
+        next_native_rng_key: Callable[[], mx.array],
+    ) -> mx.array:
+        """Lazy token ids for rows :meth:`row_allows_native_sync` admits.
+
+        One batched graph: penalties, then the shared temperature/top-k/
+        top-p/min-p filter and the Gumbel draw. Greedy rows are an argmax
+        over the penalized logits. Keys follow :meth:`native_sample_tokens`.
+        """
+        values = cls.native_penalized_logits(
+            logits_2d,
+            sampling_params_list,
+            prompt_token_id_lists,
+            output_token_id_lists,
+        )
+        output_lengths = [len(token_ids) for token_ids in output_token_id_lists]
+        row_keys = None
+        if any(sp.seed is not None for sp in sampling_params_list):
+            row_keys = [
+                None if sp.seed is None else native_sampling_key(sp.seed, n)
+                for sp, n in zip(sampling_params_list, output_lengths, strict=True)
+            ]
+        needs_engine_key = any(
+            sp.seed is None and sp.temperature >= GREEDY_TEMPERATURE_EPS
+            for sp in sampling_params_list
+        )
+        return cls._native_random_tokens(
+            values,
+            sampling_params_list,
+            next_native_rng_key() if needs_engine_key else None,
+            row_keys=row_keys,
+        )
+
     @classmethod
     def native_sample_tokens(
         cls,
@@ -778,8 +919,10 @@ def sample_from_logits(
     """Sample tokens from pre-sliced 2D logits ``(batch_size, vocab)``.
 
     Single entry point for all sampling paths. Chooses native MLX greedy
-    when possible, or eligible native random sampling with a live ``next_native_rng_key``.
-    Otherwise bridges to the vLLM torch sampler on
+    when possible, or native random sampling with a live ``next_native_rng_key``;
+    with that key, rows with penalties or an already-applied structured-output
+    mask are sampled natively too (:meth:`SamplingBatch.row_allows_native_sync`).
+    Remaining rows bridge to the vLLM torch sampler on
     ``SamplingBatch.SAMPLER_DEVICE``. Requests that need sample logprobs must
     use the vLLM sampler so ``ModelRunnerOutput`` can satisfy the OpenAI
     serving contract.
@@ -811,6 +954,77 @@ def sample_from_logits(
         mx.eval(tokens)
         return _SamplingResult(tokens.tolist())
 
+    if next_native_rng_key is not None and batch.generators_are_seeded():
+        native_rows = [
+            i
+            for i, (sp, n) in enumerate(
+                zip(batch.sampling_params_list, batch.output_lengths, strict=True)
+            )
+            if SamplingBatch.row_allows_native_sync(sp, n)
+        ]
+        if native_rows:
+            return _sample_native_rows(
+                logits_2d, batch, sampler, native_rows, next_native_rng_key
+            )
+
+    return _sample_torch(logits_2d, batch, sampler)
+
+
+def _sample_native_rows(
+    logits_2d: mx.array,
+    batch: SamplingBatch,
+    sampler: Sampler,
+    native_rows: list[int],
+    next_native_rng_key: Callable[[], mx.array],
+) -> _SamplingResult:
+    """Sample ``native_rows`` on the device and any other row with torch.
+
+    Keeps one row that needs the torch sampler (logprobs, logit bias, ...)
+    from moving the whole batch's full-vocabulary work to the CPU.
+    """
+    batch_size = len(batch.sampling_params_list)
+    whole_batch = len(native_rows) == batch_size
+    tokens = SamplingBatch.native_sync_tokens(
+        logits_2d if whole_batch else logits_2d[mx.array(native_rows)],
+        [batch.sampling_params_list[i] for i in native_rows],
+        [batch.prompt_token_id_lists[i] for i in native_rows],
+        [batch.output_token_id_lists[i] for i in native_rows],
+        next_native_rng_key=next_native_rng_key,
+    )
+    mx.eval(tokens)
+    native_tokens: list[int] = tokens.tolist()  # type: ignore[assignment]
+    if whole_batch:
+        return _SamplingResult(native_tokens)
+
+    native_set = set(native_rows)
+    torch_rows = [i for i in range(batch_size) if i not in native_set]
+    torch_batch = SamplingBatch(
+        [batch.sampling_params_list[i] for i in torch_rows],
+        [batch.prompt_token_id_lists[i] for i in torch_rows],
+        [batch.output_token_id_lists[i] for i in torch_rows],
+        vocab_size=batch.vocab_size,
+        generators={
+            j: batch.generators[i]
+            for j, i in enumerate(torch_rows)
+            if i in batch.generators
+        },
+    )
+    torch_result = _sample_torch(logits_2d[mx.array(torch_rows)], torch_batch, sampler)
+    token_ids = [0] * batch_size
+    logprobs_rows: list[LogprobsLists | None] = [None] * batch_size
+    for i, token_id in zip(native_rows, native_tokens, strict=True):
+        token_ids[i] = token_id
+    for j, i in enumerate(torch_rows):
+        token_ids[i] = torch_result.token_ids[j]
+        if torch_result.logprobs is not None:
+            logprobs_rows[i] = torch_result.logprobs.slice_request(j, 1)
+    return _SamplingResult(token_ids, SamplingBatch.merge_logprobs_rows(logprobs_rows))
+
+
+def _sample_torch(
+    logits_2d: mx.array, batch: SamplingBatch, sampler: Sampler
+) -> _SamplingResult:
+    """Bridge to the vLLM torch sampler on ``SamplingBatch.SAMPLER_DEVICE``."""
     mx.eval(logits_2d)
     logits_torch = mlx_to_torch(
         logits_2d.astype(mx.float32), device=SamplingBatch.SAMPLER_DEVICE

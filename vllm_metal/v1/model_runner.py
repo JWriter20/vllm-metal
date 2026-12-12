@@ -2020,13 +2020,12 @@ class MetalModelRunner:
 
         # ---- wait for MLX forward to complete ----
         # Only force logits here when something before sampling consumes them
-        # eagerly: the Gemma4 MTP drafter (target_hidden_states) or the
-        # structured-output bitmask. Otherwise the sampler's own eval pulls the
-        # forward through, so a separate wait here is a redundant per-step sync.
+        # eagerly: the Gemma4 MTP drafter (target_hidden_states). Otherwise the
+        # sampler's own eval pulls the forward through (the structured-output
+        # bitmask is applied lazily on the device), so a separate wait here is
+        # a redundant per-step sync.
         if target_hidden_states is not None:
             mx.eval(logits, target_hidden_states)
-        elif grammar_output is not None:
-            mx.eval(logits)
 
         # ---- apply structured output bitmask if present ----
         if grammar_output is not None:
@@ -2045,12 +2044,10 @@ class MetalModelRunner:
         vocab_size = self._vocab_size
         # Draft rows use the greedy verifier below. Only plain decode rows
         # and completed prefills can use the native sampling key.
+        # The structured-output mask is already in ``logits`` here, so
+        # constrained rows sample natively like any other.
         next_native_rng_key = (
-            self._next_native_sample_key
-            if self._native_sampling_enabled
-            and grammar_output is None
-            and not scheduler_output.has_structured_output_requests
-            else None
+            self._next_native_sample_key if self._native_sampling_enabled else None
         )
         decode_token_ids: list[list[int]] = [[] for _ in decode_reqs]
         decode_logprobs_rows: list[LogprobsLists | None] = [None for _ in decode_reqs]
