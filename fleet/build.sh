@@ -43,9 +43,15 @@ py=$env/bin/python
 "$UV" pip install -q --python "$py" -r fleet/requirements.lock
 
 wheels=$(mktemp -d); trap 'rm -rf "$wheels"' EXIT
-curl -sSfL -o "$wheels/$VLLM_WHEEL" "$VLLM_WHEEL_URL"
-echo "$VLLM_WHEEL_SHA256  $wheels/$VLLM_WHEEL" | shasum -a 256 -c -
-"$UV" pip install -q --python "$py" --no-deps "$wheels/$VLLM_WHEEL"
+# Downloads are rate-capped (shared line) and kept in $ROOT/cache for the next build.
+mkdir -p "$ROOT/cache"
+if [ ! -f "$ROOT/cache/$VLLM_WHEEL" ]; then
+  curl -sSfL --limit-rate "${FLEET_CURL_RATE:-10M}" -o "$wheels/$VLLM_WHEEL" "$VLLM_WHEEL_URL"
+  echo "$VLLM_WHEEL_SHA256  $wheels/$VLLM_WHEEL" | shasum -a 256 -c -
+  cp "$wheels/$VLLM_WHEEL" "$ROOT/cache/"
+fi
+echo "$VLLM_WHEEL_SHA256  $ROOT/cache/$VLLM_WHEEL" | shasum -a 256 -c -
+"$UV" pip install -q --python "$py" --no-deps "$ROOT/cache/$VLLM_WHEEL"
 
 git clean -qfX "${NATIVE_PATHS[@]}"   # drop stale ignored artifacts
 if xcrun -f metal >/dev/null 2>&1; then
@@ -75,7 +81,7 @@ else
     cp "$local_whl" "$wheels/$whl"
   else
     whl=vllm_metal-${base_tag#v}-cp312-cp312-macosx_15_0_arm64.whl
-    curl -sSfL -o "$wheels/$whl" "https://github.com/vllm-project/vllm-metal/releases/download/$base_tag/$whl" || {
+    curl -sSfL --limit-rate "${FLEET_CURL_RATE:-10M}" -o "$wheels/$whl" "https://github.com/vllm-project/vllm-metal/releases/download/$base_tag/$whl" || {
       echo "could not download $whl; set FLEET_NATIVE_WHEEL (see the header of this script)" >&2; exit 1; }
   fi
   echo "$base_sha  $wheels/$whl" | shasum -a 256 -c -
