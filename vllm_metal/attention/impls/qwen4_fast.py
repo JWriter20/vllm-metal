@@ -19,6 +19,7 @@ reference path.
 
 from __future__ import annotations
 
+from itertools import pairwise
 from typing import Any
 
 import mlx.core as mx
@@ -1543,7 +1544,7 @@ def _verify_spans(hidden_states: mx.array) -> list[int] | None:
         or rows > _MAX_VERIFY_ROWS
     ):
         return None
-    return [end - start for start, end in zip(cu, cu[1:])]
+    return [end - start for start, end in pairwise(cu)]
 
 
 def fast_layer_call(
@@ -1567,8 +1568,7 @@ def fast_layer_call(
     if not _enabled:
         pass
     elif hidden_states.ndim != 3 or (
-        hidden_states.shape[1] != 1
-        and (spans := _verify_spans(hidden_states)) is None
+        hidden_states.shape[1] != 1 and (spans := _verify_spans(hidden_states)) is None
     ):
         _count("reference: step with a prefill segment")
     elif hidden_states.dtype not in (mx.bfloat16, mx.float16):
