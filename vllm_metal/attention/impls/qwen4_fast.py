@@ -56,6 +56,10 @@ _kernels: dict[str, Any] = {}
 # a batch by expert and should win for large batches; up to 16 rows they do not.
 _MOE_FUSED_MAX_ROWS = 64
 
+# Submit the decode graph to the GPU every this many layers (measured on
+# Qwen4-35B-A3B, 1 row: 8.9 ms per step at once, 7.2 ms every 2 layers).
+_SUBMIT_EVERY = 2
+
 
 def _kernel(name: str, inputs: list[str], outputs: list[str], source: str) -> Any:
     kernel = _kernels.get(name)
@@ -1558,7 +1562,13 @@ def fast_layer_call(
             mixed, mask=mask, cache=cache, position_ids=position_ids
         )
     mixed, inj, hidden_states = plan.mlp_residual(hidden_states, (branch, inj))
-    return plan.moe(mixed, hidden_states, inj)
+    output = plan.moe(mixed, hidden_states, inj)
+    if layer.__dict__.get("_q4_fast_index", 0) % _SUBMIT_EVERY == _SUBMIT_EVERY - 1:
+        # Hand the layers built so far to the GPU, so that it runs them while
+        # Python builds the next ones; otherwise the whole graph build (about
+        # 2 ms) comes before any GPU work.
+        mx.async_eval(output)
+    return output
 
 
 # Layer calls by the path they took, so that a fallback is visible in the log.
