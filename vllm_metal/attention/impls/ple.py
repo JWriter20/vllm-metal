@@ -8,6 +8,7 @@ EOS context, as mlx-vlm's own cache does.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from itertools import pairwise
 
 import mlx.core as mx
@@ -240,16 +241,23 @@ class PLEPagedWrapper(nn.Module):
             )
             outputs = outputs.reshape(*hidden_states.shape)
         else:
-            runs = [
-                self._run(
-                    hidden_states[:, start:end],
-                    input_ids[:, start:end],
-                    tails[request : request + 1],
-                    contexts[request : request + 1],
-                    None if embeddings is None else embeddings[None, start:end],
-                )
-                for request, (start, end) in enumerate(pairwise(boundaries))
-            ]
+            # LoRA routes by the step's packed rows; each of these calls sees
+            # one request's.
+            lora_rows = getattr(
+                getattr(self._inner.key_proj, "punica_wrapper", None), "rows", None
+            )
+            runs = []
+            for request, (start, end) in enumerate(pairwise(boundaries)):
+                with lora_rows(start, end) if lora_rows else nullcontext():
+                    runs.append(
+                        self._run(
+                            hidden_states[:, start:end],
+                            input_ids[:, start:end],
+                            tails[request : request + 1],
+                            contexts[request : request + 1],
+                            None if embeddings is None else embeddings[None, start:end],
+                        )
+                    )
             outputs = mx.concatenate([run[0] for run in runs], axis=1)
             tails = mx.concatenate([run[1] for run in runs], axis=0)
             new_contexts = mx.concatenate([run[2] for run in runs], axis=0)

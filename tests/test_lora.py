@@ -244,6 +244,44 @@ def test_punica_rejects_routing_row_count_mismatch() -> None:
 
 
 @pytest.mark.parametrize(
+    "adapters",
+    [
+        pytest.param([1, 1, 1, 2, 2, 0, 0, 0], id="contiguous-runs"),
+        pytest.param([1, 2, 1, 2, 0, 1, 2, 1], id="fragmented"),
+    ],
+)
+def test_punica_rows_route_a_call_that_sees_part_of_the_step(adapters) -> None:
+    """A layer that runs once per request sees a slice of the step's rows."""
+    rng = np.random.default_rng(0)
+    lora_a = mx.array(rng.standard_normal((2, 2, 4)).astype(np.float32))
+    lora_b = mx.array(rng.standard_normal((2, 3, 2)).astype(np.float32))
+    x = mx.array(rng.standard_normal((len(adapters), 4)).astype(np.float32))
+    y = mx.zeros((len(adapters), 3))
+    wrapper = punica_mod.PunicaWrapperMLX(
+        max_num_batched_tokens=16, max_batches=8, max_loras=2
+    )
+    wrapper.update_metadata(
+        LoRAMapping(
+            index_mapping=tuple(adapters), prompt_mapping=(1,), is_prefill=True
+        ),
+        lora_index_to_id=[1, 2],
+    )
+    whole = np.array(wrapper.add_lora_linear(y, x, lora_a, lora_b, 1.0))
+
+    for start, end in [(0, 3), (3, 7), (5, 7), (7, 8)]:
+        with wrapper.rows(start, end):
+            part = wrapper.add_lora_linear(
+                y[start:end], x[start:end], lora_a, lora_b, 1.0
+            )
+        np.testing.assert_allclose(np.array(part), whole[start:end], atol=1e-6)
+
+    # The step's own routing is back once the slice is done.
+    np.testing.assert_array_equal(
+        np.array(wrapper.add_lora_linear(y, x, lora_a, lora_b, 1.0)), whole
+    )
+
+
+@pytest.mark.parametrize(
     "index_mapping",
     [(11, 11, 22, 0), (11, 22, 11, 0)],
     ids=["contiguous", "fragmented"],
