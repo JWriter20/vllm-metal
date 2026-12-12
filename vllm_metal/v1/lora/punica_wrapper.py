@@ -7,9 +7,12 @@ active adapter rather than gathering a copy of the weights for every row.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import mlx.core as mx
+import numpy as np
 
 if TYPE_CHECKING:
     from vllm.lora.layers import LoRAMapping
@@ -70,6 +73,48 @@ class PunicaWrapperMLX:
                 for slot, indices in sorted(token_indices_by_slot.items())
             )
         self._no_lora = not active_slots
+
+    @contextmanager
+    def rows(self, start: int, end: int) -> Iterator[None]:
+        """Route calls that see only rows ``[start, end)`` of the step.
+
+        For a layer that runs once per request rather than once over the
+        packed step (Qwen4's n-gram embedding layer).
+        """
+        if self._no_lora:
+            yield
+            return
+        saved = (
+            self._contiguous_runs,
+            self._token_indices_by_slot,
+            self._num_tokens,
+        )
+        if self._contiguous_runs:
+            self._contiguous_runs = tuple(
+                (slot, max(run_start, start) - start, min(run_end, end) - start)
+                for slot, run_start, run_end in self._contiguous_runs
+                if run_start < end and run_end > start
+            )
+            self._no_lora = all(slot is None for slot, _, _ in self._contiguous_runs)
+        else:
+            narrowed = []
+            for slot, indices in self._token_indices_by_slot:
+                kept = np.array(indices)
+                kept = kept[(kept >= start) & (kept < end)] - start
+                if kept.size:
+                    narrowed.append((slot, mx.array(kept, dtype=mx.int32)))
+            self._token_indices_by_slot = tuple(narrowed)
+            self._no_lora = not narrowed
+        self._num_tokens = end - start
+        try:
+            yield
+        finally:
+            (
+                self._contiguous_runs,
+                self._token_indices_by_slot,
+                self._num_tokens,
+            ) = saved
+            self._no_lora = False
 
     def add_lora_linear(
         self,
