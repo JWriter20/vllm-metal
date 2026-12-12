@@ -446,14 +446,145 @@ class TestPLEPagedWrapper:
             np.testing.assert_allclose(got, want, atol=2e-3, err_msg=req)
 
 
+def run_verify_schedule(
+    reference_lm, paged_lm, runtime
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Prefill two requests, then run verify spans of 1 + 3 drafts with partial
+    accepts. Returns, per request, the logits of the kept rows and the plain
+    (unpaged) model's logits for the same accepted stream.
+    """
+    from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
+    from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
+    from vllm_metal.attention.impls.ple import apply_ple_spec_acceptance
+    from vllm_metal.attention.impls.qwen4_fast import apply_fast_verify_acceptance
+
+    num_kv_groups = len(runtime.kv_scheduler_group_indices())
+    num_state_groups = len(runtime.state_scheduler_group_indices())
+    requests = ("a", "b")
+    kv_blocks = {
+        req: [[3 * (2 * g + r) + i for i in range(3)] for g in range(num_kv_groups)]
+        for r, req in enumerate(requests)
+    }
+    state_blocks = {
+        req: [
+            6 * num_kv_groups + r * num_state_groups + g
+            for g in range(num_state_groups)
+        ]
+        for r, req in enumerate(requests)
+    }
+    # Each request's true token stream; drafts are right or wrong at will.
+    truth = {"a": list(range(9, 49)), "b": list(range(60, 100))}
+    offsets = dict.fromkeys(requests, 0)
+
+    def run_step(segments, num_decode):
+        positions = [
+            (req, pos)
+            for req, tokens in segments
+            for pos in range(offsets[req], offsets[req] + len(tokens))
+        ]
+        groups = tuple(
+            PagedKVGroupContext(
+                slot_mapping=[
+                    kv_blocks[req][g][pos // 16] * 16 + pos % 16
+                    for req, pos in positions
+                ],
+                block_tables=[kv_blocks[req][g] for req, _ in segments],
+                block_size=16,
+            )
+            for g in range(num_kv_groups)
+        )
+        ctx = PagedAttentionContext(
+            slot_mapping=groups[0].slot_mapping,
+            block_tables=groups[0].block_tables,
+            kv_groups=groups,
+            context_lens=[offsets[req] + len(tokens) for req, tokens in segments],
+            offsets=[offsets[req] for req, _ in segments],
+            cu_seqlens=list(
+                accumulate((len(tokens) for _, tokens in segments), initial=0)
+            ),
+            num_decode_requests=num_decode,
+        )
+        runtime.populate_step_context(
+            req_ids=[req for req, _ in segments],
+            ctx=ctx,
+            state_block_ids=[
+                [[block] for block in state_blocks[req]] for req, _ in segments
+            ],
+            step_positions=[(offsets[req], len(tokens)) for req, tokens in segments],
+        )
+        for state_cache in runtime.state_caches:
+            state_cache.spec_verify_stash = None
+            state_cache.ple_verify_stash = None
+            state_cache.fast_verify_stash = None
+        set_context(ctx)
+        try:
+            logits = paged_lm.lm_head(
+                paged_lm.model(
+                    mx.array([[t for _, tokens in segments for t in tokens]]),
+                    cache=[OffsetCache(max(ctx.offsets)) for _ in range(8)],
+                )
+            )
+            outputs = [logits]
+            runtime.extend_forward_eval_outputs(outputs)
+            mx.eval(*outputs)
+        finally:
+            clear_context()
+        return [
+            np.array(logits[0, start:end].astype(mx.float32))
+            for start, end in pairwise(ctx.cu_seqlens)
+        ]
+
+    def accept(committed):
+        for state_cache in runtime.state_caches:
+            if state_cache.spec_verify_stash is not None:
+                apply_spec_decode_acceptance(
+                    state_cache, GDNLazyKernels.shared(), committed
+                )
+            if state_cache.ple_verify_stash is not None:
+                apply_ple_spec_acceptance(state_cache, committed)
+            if state_cache.fast_verify_stash is not None:
+                apply_fast_verify_acceptance(state_cache, committed)
+        runtime.materialize_pending_state()
+
+    # Prefill, then verify spans of 1 + 3 drafts. Each entry: how many
+    # drafts are right (the next one is wrong).
+    prompt = {"a": 7, "b": 5}
+    run_step([(req, truth[req][: prompt[req]]) for req in requests], 0)
+    for req in requests:
+        offsets[req] = prompt[req]
+    got: dict[str, list[np.ndarray]] = {req: [] for req in requests}
+    schedule = [(0, 3), (1, 0), (3, 2), (2, 1), (0, 0), (3, 3), (1, 2)]
+    for accepted in schedule:
+        segments = []
+        for req, right in zip(requests, accepted, strict=True):
+            pos = offsets[req]
+            span = truth[req][pos : pos + 1 + right]
+            span += [500 - k for k in range(3 - right)]  # wrong drafts
+            segments.append((req, span))
+        rows = run_step(segments, len(segments))
+        committed = [right + 1 for right in accepted]
+        accept(committed)
+        for (req, _), keep, out in zip(segments, committed, rows, strict=True):
+            got[req].extend(out[:keep])
+            offsets[req] += keep
+
+    result = {}
+    for req in requests:
+        cache = reference_lm.make_cache()
+        stream = truth[req][: offsets[req]]
+        want = np.array(
+            reference_lm.lm_head(
+                reference_lm.model(mx.array([stream]), cache=cache)
+            ).astype(mx.float32)
+        )[0, prompt[req] :]
+        result[req] = (np.stack(got[req]), want)
+    return result
+
+
 class TestQwen4SpecVerify:
     """Verify spans with partial accepts leave GDN, PLE and QSA state exact."""
 
     def test_partial_accepts_match_plain_decoding(self) -> None:
-        from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
-        from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
-        from vllm_metal.attention.impls.ple import apply_ple_spec_acceptance
-
         mx.random.seed(11)
         reference = _tiny_qwen4_model()
         _randomize(reference)
@@ -468,124 +599,9 @@ class TestQwen4SpecVerify:
             runtime, 40, block_size=16, num_kv_heads=2, head_dim=64, index_key_dim=32
         )
         runtime.patch_model(paged_lm.model)
-        num_kv_groups = len(runtime.kv_scheduler_group_indices())
-        num_state_groups = len(runtime.state_scheduler_group_indices())
-        requests = ("a", "b")
-        kv_blocks = {
-            req: [[3 * (2 * g + r) + i for i in range(3)] for g in range(num_kv_groups)]
-            for r, req in enumerate(requests)
-        }
-        state_blocks = {
-            req: [
-                6 * num_kv_groups + r * num_state_groups + g
-                for g in range(num_state_groups)
-            ]
-            for r, req in enumerate(requests)
-        }
-        # Each request's true token stream; drafts are right or wrong at will.
-        truth = {"a": list(range(9, 49)), "b": list(range(60, 100))}
-        offsets = dict.fromkeys(requests, 0)
-
-        def run_step(segments, num_decode):
-            positions = [
-                (req, pos)
-                for req, tokens in segments
-                for pos in range(offsets[req], offsets[req] + len(tokens))
-            ]
-            groups = tuple(
-                PagedKVGroupContext(
-                    slot_mapping=[
-                        kv_blocks[req][g][pos // 16] * 16 + pos % 16
-                        for req, pos in positions
-                    ],
-                    block_tables=[kv_blocks[req][g] for req, _ in segments],
-                    block_size=16,
-                )
-                for g in range(num_kv_groups)
-            )
-            ctx = PagedAttentionContext(
-                slot_mapping=groups[0].slot_mapping,
-                block_tables=groups[0].block_tables,
-                kv_groups=groups,
-                context_lens=[offsets[req] + len(tokens) for req, tokens in segments],
-                offsets=[offsets[req] for req, _ in segments],
-                cu_seqlens=list(
-                    accumulate((len(tokens) for _, tokens in segments), initial=0)
-                ),
-                num_decode_requests=num_decode,
-            )
-            runtime.populate_step_context(
-                req_ids=[req for req, _ in segments],
-                ctx=ctx,
-                state_block_ids=[
-                    [[block] for block in state_blocks[req]] for req, _ in segments
-                ],
-                step_positions=[
-                    (offsets[req], len(tokens)) for req, tokens in segments
-                ],
-            )
-            for state_cache in runtime.state_caches:
-                state_cache.spec_verify_stash = None
-                state_cache.ple_verify_stash = None
-            set_context(ctx)
-            try:
-                logits = paged_lm.lm_head(
-                    paged_lm.model(
-                        mx.array([[t for _, tokens in segments for t in tokens]]),
-                        cache=[OffsetCache(max(ctx.offsets)) for _ in range(8)],
-                    )
-                )
-                outputs = [logits]
-                runtime.extend_forward_eval_outputs(outputs)
-                mx.eval(*outputs)
-            finally:
-                clear_context()
-            return [
-                np.array(logits[0, start:end])
-                for start, end in pairwise(ctx.cu_seqlens)
-            ]
-
-        def accept(committed):
-            for state_cache in runtime.state_caches:
-                if state_cache.spec_verify_stash is not None:
-                    apply_spec_decode_acceptance(
-                        state_cache, GDNLazyKernels.shared(), committed
-                    )
-                if state_cache.ple_verify_stash is not None:
-                    apply_ple_spec_acceptance(state_cache, committed)
-            runtime.materialize_pending_state()
-
-        # Prefill, then verify spans of 1 + 3 drafts. Each entry: how many
-        # drafts are right (the next one is wrong).
-        prompt = {"a": 7, "b": 5}
-        run_step([(req, truth[req][: prompt[req]]) for req in requests], 0)
-        for req in requests:
-            offsets[req] = prompt[req]
-        got: dict[str, list[np.ndarray]] = {req: [] for req in requests}
-        schedule = [(0, 3), (1, 0), (3, 2), (2, 1), (0, 0), (3, 3), (1, 2)]
-        for accepted in schedule:
-            segments = []
-            for req, right in zip(requests, accepted, strict=True):
-                pos = offsets[req]
-                span = truth[req][pos : pos + 1 + right]
-                span += [500 - k for k in range(3 - right)]  # wrong drafts
-                segments.append((req, span))
-            rows = run_step(segments, len(segments))
-            committed = [right + 1 for right in accepted]
-            accept(committed)
-            for (req, _), keep, out in zip(segments, committed, rows, strict=True):
-                got[req].extend(out[:keep])
-                offsets[req] += keep
-
-        for req in requests:
-            cache = reference_lm.make_cache()
-            stream = truth[req][: offsets[req]]
-            want = np.array(
-                reference_lm.lm_head(
-                    reference_lm.model(mx.array([stream]), cache=cache)
-                )
-            )[0, prompt[req] :]
-            np.testing.assert_allclose(np.stack(got[req]), want, atol=2e-3, err_msg=req)
+        results = run_verify_schedule(reference_lm, paged_lm, runtime)
+        for req, (got, want) in results.items():
+            np.testing.assert_allclose(got, want, atol=2e-3, err_msg=req)
 
 
 class _FakeGDN(nn.Module):

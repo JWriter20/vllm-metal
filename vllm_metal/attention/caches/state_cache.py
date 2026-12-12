@@ -56,6 +56,8 @@ class PagedStateCache:
         self.spec_verify_stash: GDNSpecVerifyStep | None = None
         # The same for Qwen4's PLE layers (``impls/ple.py``).
         self.ple_verify_stash: list[Any] | None = None
+        # The same for GDN layers on the Qwen4 fast verify path.
+        self.fast_verify_stash: list[Any] | None = None
 
     def store_conv_state(self, layer_idx: int, array: mx.array) -> None:
         """Store a layer's updated conv pool, keeping pool siblings aliased."""

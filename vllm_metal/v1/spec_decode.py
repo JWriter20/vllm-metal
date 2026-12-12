@@ -394,27 +394,34 @@ class SpeculativeDecodeController:
             mx.take_along_axis(probs, draft_ids, axis=-1)[:, 0],
         )
 
-        # One key per row: the request's own for seeded rows, else split
-        # from this step's engine key. Each key feeds the acceptance draw and
-        # the residual draw through separate halves.
-        if any(k is None for k in keys):
-            engine = mx.random.split(next_native_rng_key(), num_rows)
-            keys = [engine[i] if k is None else k for i, k in enumerate(keys)]
-        halves = [mx.random.split(k) for k in keys]
-        uniforms = mx.concatenate(
-            [mx.random.uniform(shape=(1,), key=h[0]) for h in halves]
-        )
+        # Seeded rows draw from their own key (split into an acceptance half
+        # and a residual half); the other rows share this step's engine key,
+        # told apart by their row position, as the plain sampler does.
+        if all(k is None for k in keys):
+            accept_key, draw_key = mx.random.split(next_native_rng_key())
+            uniforms = mx.random.uniform(shape=(num_rows,), key=accept_key)
+            seeds = mx.broadcast_to(draw_key.view(mx.int64).reshape(-1), (num_rows,))
+            positions = mx.arange(num_rows, dtype=mx.int64)
+        else:
+            if any(k is None for k in keys):
+                engine = mx.random.split(next_native_rng_key(), num_rows)
+                keys = [engine[i] if k is None else k for i, k in enumerate(keys)]
+            halves = [mx.random.split(k) for k in keys]
+            uniforms = mx.concatenate(
+                [mx.random.uniform(shape=(1,), key=h[0]) for h in halves]
+            )
+            seeds = mx.stack([h[1] for h in halves]).view(mx.int64).reshape(-1)
+            positions = mx.zeros((num_rows,), dtype=mx.int64)
         is_draft_row = mx.array([d >= 0 for d in drafts])[:, None]
         residual = mx.where(
             is_draft_row & (mx.arange(vocab_size)[None] == draft_ids),
             -mx.inf,
             mx.where(is_greedy[:, None], values, filtered),
         )
-        seeds = mx.stack([h[1] for h in halves]).view(mx.int64).reshape(-1)
         sampled = get_ops().gumbel_sample(
             residual,
             seeds,
-            mx.zeros((num_rows,), dtype=mx.int64),
+            positions,
             mx.array([0.0 if g else 1.0 for g in greedy], dtype=mx.float32),
         )
         mx.eval(keep_prob, uniforms, sampled)

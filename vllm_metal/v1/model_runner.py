@@ -1543,6 +1543,7 @@ class MetalModelRunner:
             for state_cache in hybrid_runtime.state_caches:
                 state_cache.spec_verify_stash = None
                 state_cache.ple_verify_stash = None
+                state_cache.fast_verify_stash = None
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -2199,6 +2200,12 @@ class MetalModelRunner:
                     )
                 if state_cache.ple_verify_stash is not None:
                     apply_ple_spec_acceptance(state_cache, committed_rows)
+                if state_cache.fast_verify_stash is not None:
+                    from vllm_metal.attention.impls.qwen4_fast import (
+                        apply_fast_verify_acceptance,
+                    )
+
+                    apply_fast_verify_acceptance(state_cache, committed_rows)
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(

@@ -18,7 +18,12 @@ import pytest
 import torch
 from mlx_vlm.utils import get_model_and_args, update_module_configs
 
-from tests.attention.test_qwen4_hybrid import TINY_QWEN4_MOE, TestQSAPaged, _randomize
+from tests.attention.test_qwen4_hybrid import (
+    TINY_QWEN4_MOE,
+    TestQSAPaged,
+    _randomize,
+    run_verify_schedule,
+)
 from tests.stub_runner import initialize_hybrid_runtime
 from vllm_metal.attention.impls import qwen4_fast
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
@@ -534,3 +539,35 @@ def test_gdn_decode_adds_each_rows_adapter() -> None:
         for w, p in zip(want[5:], plain[5:], strict=True)
     ]
     assert sum(change > 0.1 for change in changed) >= 4, changed
+
+
+def test_verify_steps_with_partial_accepts_match_plain_decoding() -> None:
+    """Verify steps on the fast path (per-depth GDN states, acceptance picks
+    the accepted depth) give the same kept rows as the reference verify path
+    and as plain decoding of the accepted stream, within bfloat16 noise; a
+    wrong state after a partial accept moves the logits far past that.
+    """
+
+    def run(fast: bool):
+        with pytest.MonkeyPatch.context() as patch:
+            if fast:
+                patch.setenv("VLLM_METAL_QWEN4_FAST_DECODE", "1")
+            runtime, reference_lm, paged_lm = _paged_models()
+        try:
+            before = dict(qwen4_fast._counts) if fast else {}
+            results = run_verify_schedule(reference_lm, paged_lm, runtime)
+            if fast:
+                assert qwen4_fast._counts.get("fast GDN verify", 0) > before.get(
+                    "fast GDN verify", 0
+                )
+            return results
+        finally:
+            qwen4_fast.set_enabled(False)
+
+    slow, fast = run(False), run(True)
+    for req, (got, want) in fast.items():
+        scale = float(np.abs(want).max())
+        np.testing.assert_allclose(got, want, rtol=0, atol=0.1 * scale, err_msg=req)
+        np.testing.assert_allclose(
+            got, slow[req][0], rtol=0, atol=0.1 * scale, err_msg=req
+        )

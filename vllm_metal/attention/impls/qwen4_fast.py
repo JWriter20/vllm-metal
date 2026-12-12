@@ -24,6 +24,7 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from vllm.logger import init_logger
 
 from vllm_metal.attention.patching import find_layers
@@ -1440,6 +1441,14 @@ def gdn_decode(wrapper: Any, x: mx.array, ctx: Any) -> mx.array | None:
     rows = x.shape[0] * x.shape[1]
     cu_seqlens = ctx.cu_seqlens
     if (
+        cu_seqlens is not None
+        and x.shape[0] == 1
+        and ctx.num_decode_requests == len(cu_seqlens) - 1 < rows
+        and cu_seqlens[-1] == rows
+        and rows <= _MAX_VERIFY_ROWS
+    ):
+        return _gdn_verify(wrapper, plan, x, ctx)
+    if (
         cu_seqlens is None
         or len(cu_seqlens) - 1 != rows
         or ctx.num_decode_requests != rows
@@ -1495,6 +1504,129 @@ def gdn_decode(wrapper: Any, x: mx.array, ctx: Any) -> mx.array | None:
     if batch_rows:
         output = output.reshape(rows, 1, -1)
     return output
+
+
+def _gdn_verify(wrapper: Any, plan: Any, x: mx.array, ctx: Any) -> mx.array:
+    """A verify step of a paged GDN layer: decode-only, packed spans.
+
+    The single-token step kernel runs once per span depth, over the requests
+    whose span is that deep, each depth reading the states the previous one
+    wrote. The full-span states are stored as a decode step stores them; the
+    states at every depth stay with the state cache until the step's
+    acceptance, which writes the accepted depth's states for requests that
+    rejected a draft (:func:`apply_fast_verify_acceptance`).
+    """
+    inner = wrapper._inner
+    modules = tuple(inner[name] for name in plan.linears)
+    if plan.merged.stale(*modules):
+        plan = _GDNPlan(inner)
+        object.__setattr__(wrapper, "_q4_fast_gdn", plan)
+    _count("fast GDN verify")
+    cu = ctx.cu_seqlens
+    spans = [end - start for start, end in pairwise(cu)]
+    state = wrapper._prepare_gdn_forward_state(x, ctx)
+    hk, hv, dk, dv, kd, vd, conv, width = plan.dims
+    projected = plan.merged(x)
+    if _lora_parts(modules):
+        projected = _with_lora(plan.merged.lora, x, projected)
+    state_cache, cache_idx = wrapper._gdn_state_cache, wrapper._gdn_cache_idx
+    slot_ids = list(state.slot_ids)
+    conv_view = state_cache.conv_state_for_decode(cache_idx, slot_ids)
+    rec_view = state_cache.recurrent_state_for_decode(cache_idx, slot_ids)
+    conv_state, conv_slots = conv_view.state, conv_view.state_slot_ids
+    rec_state, rec_slots = rec_view.state, rec_view.state_slot_ids
+    dtype = x.dtype
+    ks = inner.conv_kernel_size
+
+    outputs: list[tuple[list[int], mx.array]] = []
+    depths: list[tuple[list[int], mx.array, mx.array]] = []
+    previous: list[int] = list(range(len(spans)))
+    for depth in range(max(spans)):
+        active = [r for r in range(len(spans)) if spans[r] > depth]
+        token_rows = [cu[r] + depth for r in active]
+        if depth:
+            index = mx.array([previous.index(r) for r in active], dtype=mx.int32)
+            conv_slots = rec_slots = index
+        n = len(active)
+        gated, conv_state, rec_state = plan.step(
+            inputs=[
+                mx.take(projected, mx.array(token_rows, dtype=mx.int32), axis=1),
+                conv_state,
+                inner.conv1d.weight,
+                conv_slots,
+                rec_state,
+                rec_slots,
+                inner.A_log,
+                inner.dt_bias,
+                inner.norm.weight,
+            ],
+            template=[
+                ("T", dtype),
+                ("CT", conv_view.state.dtype),
+                ("RT", rec_view.state.dtype),
+            ],
+            grid=(32, 32, n * hv),
+            threadgroup=(32, 32, 1),
+            output_shapes=[(1, n, vd), (n, ks - 1, conv), (n, hv, dv, dk)],
+            output_dtypes=[dtype, conv_view.state.dtype, rec_view.state.dtype],
+        )
+        outputs.append((token_rows, gated))
+        depths.append((active, conv_state, rec_state))
+        previous = active
+
+    order = [row for rows, _ in outputs for row in rows]
+    inverse = np.empty(len(order), dtype=np.int32)
+    inverse[order] = np.arange(len(order), dtype=np.int32)
+    gated = mx.concatenate([g for _, g in outputs], axis=1)
+    gated = mx.take(gated, mx.array(inverse), axis=1)
+
+    def final(column: int) -> mx.array:
+        picks = [
+            depths[spans[r] - 1][column][depths[spans[r] - 1][0].index(r)]
+            for r in range(len(spans))
+        ]
+        return mx.stack(picks)
+
+    state_cache.write_conv_rows(cache_idx, final(1), conv_view.cache_slot_ids)
+    if conv_view.uses_compact_state:
+        state_cache.clear_pending_conv_state(cache_idx)
+    state_cache.clear_pending_recurrent_state(cache_idx)
+    state_cache.set_pending_recurrent_state(cache_idx, slot_ids, final(2))
+    if state_cache.fast_verify_stash is None:
+        state_cache.fast_verify_stash = []
+    state_cache.fast_verify_stash.append((cache_idx, slot_ids, spans, depths))
+    return inner.out_proj(gated)
+
+
+def apply_fast_verify_acceptance(state_cache: Any, committed_rows: list[int]) -> None:
+    """Store the accepted depth's GDN states of requests that rejected a draft."""
+    stash = state_cache.fast_verify_stash
+    state_cache.fast_verify_stash = None
+    if not stash:
+        return
+    for cache_idx, slot_ids, spans, depths in stash:
+        partial = [r for r, span in enumerate(spans) if committed_rows[r] < span]
+        if not partial:
+            continue
+        if any(committed_rows[r] < 1 for r in partial):
+            raise ValueError("committed rows must be within the GDN verify span")
+        conv_rows, rec_rows = [], []
+        for r in partial:
+            active, conv_state, rec_state = depths[committed_rows[r] - 1]
+            conv_rows.append(conv_state[active.index(r)])
+            rec_rows.append(rec_state[active.index(r)])
+        partial_slots = [slot_ids[r] for r in partial]
+        state_cache.write_conv_rows(
+            cache_idx, mx.stack(conv_rows), mx.array(partial_slots, dtype=mx.int32)
+        )
+        pending = state_cache.pending_recurrent_states[cache_idx]
+        pending_slots = state_cache.pending_recurrent_slot_ids[cache_idx]
+        if pending is None or pending_slots != slot_ids:
+            raise RuntimeError("GDN verify state was consumed before acceptance")
+        merged = mx.array(pending)
+        merged[mx.array(partial, dtype=mx.int32)] = mx.stack(rec_rows)
+        state_cache.clear_pending_recurrent_state(cache_idx)
+        state_cache.set_pending_recurrent_state(cache_idx, slot_ids, merged)
 
 
 class _LayerPlan:
