@@ -300,7 +300,9 @@ class TestSpecDecodePolicy:
     def test_hybrid_rejects_non_gdn_state_family(self) -> None:
         # The verify-span staging and acceptance rollback live in the GDN
         # state wrapper only; other hybrid families have no rollback.
-        with pytest.raises(NotImplementedError, match="GDN and Qwen4 state families only"):
+        with pytest.raises(
+            NotImplementedError, match="GDN and Qwen4 state families only"
+        ):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
@@ -310,7 +312,9 @@ class TestSpecDecodePolicy:
             )
 
     def test_hybrid_rejects_non_ngram_speculator(self) -> None:
-        with pytest.raises(NotImplementedError, match=r"ngram \(GDN, Qwen4\) and MTP \(Qwen4\) only"):
+        with pytest.raises(
+            NotImplementedError, match=r"ngram \(GDN, Qwen4\) and MTP \(Qwen4\) only"
+        ):
             SpeculativeDecodeController().validate_supported(
                 _scheduler_output(scheduled_spec_decode_tokens={"r0": [1]}),
                 [("r0", _request_state())],
@@ -712,3 +716,45 @@ class TestVerifySampled:
         # Row 1: argmax is 1, but 1 was just output: 3 (1.9) wins; kept.
         # Row 2: 1 and 3 are both penalized: 1.2 vs 0.9 vs 1.0 -> token 1.
         assert emitted == [[1, 3, 1]]
+
+    @pytest.mark.parametrize(
+        ("forced", "expected"),
+        [
+            # A forced token that differs from the draft replaces it and ends
+            # the span: the later draft is rejected.
+            ((None, 7, None), [1, 7]),
+            # A forced token equal to the draft keeps it.
+            ((1, None, None), [1, 3, 1]),
+            # A forced bonus row emits the forced token.
+            ((None, None, 6), [1, 3, 6]),
+        ],
+    )
+    def test_forced_thinking_tokens_win_at_their_position(
+        self, forced, expected
+    ) -> None:
+        sp = SamplingParams(temperature=0.0, presence_penalty=1.0)
+        state = SimpleNamespace(
+            sampling_params=sp, token_ids=[5, 0], prompt_len=1, generated_tokens=1
+        )
+        segment = PagedDecodeSegment(
+            req_id="r0",
+            input_token_ids=(0, 1, 3),
+            start_row=0,
+            num_query_tokens=3,
+            draft_token_ids=(1, 3),
+            cache_start_pos=1,
+            block_ids=((0,),),
+        )
+        logits = mx.array(
+            [[self.VOCAB_LOGITS[0], self.VOCAB_LOGITS[1], self.VOCAB_LOGITS[1]]]
+        )
+        controller = SpeculativeDecodeController()
+        controller.allow_sampled = True
+        emitted = controller.verify_sampled(
+            logits,
+            [("r0", state)],
+            [segment],
+            next_native_rng_key=lambda: mx.random.key(0),
+            forced_token_ids=[forced],
+        )
+        assert emitted == [expected]

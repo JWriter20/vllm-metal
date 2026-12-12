@@ -37,7 +37,10 @@ upstream yet, built from source into a pinned environment.
   11. Qwen4 fast decode path, off unless `VLLM_METAL_QWEN4_FAST_DECODE=1`:
      decode-only steps run the gated residuals, the MoE block and the GDN
      step in run-time Metal kernels (`perf/fast-decode`, off `fleet/main`);
-  12. this directory, the version suffix and one changed default:
+  12. `thinking_token_budget` on the MLX runner, forcing the end of
+     reasoning exactly as vLLM's GPU runner does (`fleet/thinking-budget`,
+     off `fleet/main`);
+  13. this directory, the version suffix and one changed default:
      `VLLM_METAL_REQUIRE_KV_BUDGET` is on, so a server refuses to start
      without `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
      `--num-gpu-blocks-override`. Upstream sizes the KV pool as if it had

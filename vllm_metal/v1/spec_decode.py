@@ -246,8 +246,15 @@ class SpeculativeDecodeController:
         logits: mx.array,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
         decode_segments: Sequence[PagedDecodeSegment],
+        forced_token_ids: Sequence[Sequence[int | None] | None] | None = None,
     ) -> list[list[int]]:
-        """Verify scheduled draft tokens with greedy target logits."""
+        """Verify scheduled draft tokens with greedy target logits.
+
+        ``forced_token_ids`` optionally gives, per segment, the token each
+        query position must take (thinking-token budget), or ``None`` for a
+        free position; it replaces that position's argmax, as upstream's
+        forcing does in the verified logits.
+        """
         if len(decode_reqs) != len(decode_segments):
             raise ValueError("decode_reqs and decode_segments must have equal length")
 
@@ -271,10 +278,20 @@ class SpeculativeDecodeController:
         flat_target_tokens: list[int] = target_tokens.tolist()  # type: ignore[assignment]
 
         sampled_token_ids: list[list[int]] = []
-        for segment in decode_segments:
+        for segment_index, segment in enumerate(decode_segments):
             row_tokens = flat_target_tokens[
                 segment.start_row : segment.start_row + segment.num_query_tokens
             ]
+            forced = (
+                forced_token_ids[segment_index]
+                if forced_token_ids is not None
+                else None
+            )
+            if forced is not None:
+                row_tokens = [
+                    token_id if forced_id is None else forced_id
+                    for token_id, forced_id in zip(row_tokens, forced, strict=True)
+                ]
             output_ids: list[int] = []
             rejected = False
 
@@ -310,6 +327,7 @@ class SpeculativeDecodeController:
         decode_segments: Sequence[PagedDecodeSegment],
         *,
         next_native_rng_key: Callable[[], mx.array],
+        forced_token_ids: Sequence[Sequence[int | None] | None] | None = None,
     ) -> list[list[int]]:
         """Speculative sampling of drafts that were proposed as point masses.
 
@@ -324,6 +342,11 @@ class SpeculativeDecodeController:
         distribution concentrated on ``d_j``, so every emitted token follows
         the target distribution. Greedy rows keep a draft iff it is the
         argmax.
+
+        ``forced_token_ids`` gives, per segment, the token a query position
+        must take (thinking-token budget) or ``None``: a forced position keeps
+        its draft only if the draft is that token and otherwise emits it, so
+        later drafts are rejected as with any other replacement.
         """
         if len(decode_reqs) != len(decode_segments):
             raise ValueError("decode_reqs and decode_segments must have equal length")
@@ -431,10 +454,23 @@ class SpeculativeDecodeController:
 
         result: list[list[int]] = []
         row = 0
-        for segment in decode_segments:
+        for segment_index, segment in enumerate(decode_segments):
+            forced = (
+                forced_token_ids[segment_index]
+                if forced_token_ids is not None
+                else None
+            )
             emitted: list[int] = []
             for j in range(segment.num_query_tokens):
                 index = row + j
+                forced_id = forced[j] if forced is not None else None
+                if forced_id is not None:
+                    keep_list[index] = float(
+                        j < len(segment.draft_token_ids)
+                        and segment.draft_token_ids[j] == forced_id
+                    )
+                    uniform_list[index] = 0.0
+                    sampled_list[index] = forced_id
                 if j < len(segment.draft_token_ids) and (
                     uniform_list[index] < keep_list[index]
                 ):
