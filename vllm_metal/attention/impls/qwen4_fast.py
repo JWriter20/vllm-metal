@@ -49,6 +49,10 @@ inline float q4_sig(float x) {
 
 _kernels: dict[str, Any] = {}
 
+# Row limit of the fused MoE tier. MLX gathered matmuls sort the routes of
+# a batch by expert and should win for large batches; up to 16 rows they do not.
+_MOE_FUSED_MAX_ROWS = 64
+
 
 def _kernel(name: str, inputs: list[str], outputs: list[str], source: str) -> Any:
     kernel = _kernels.get(name)
@@ -58,7 +62,7 @@ def _kernel(name: str, inputs: list[str], outputs: list[str], source: str) -> An
             input_names=inputs,
             output_names=outputs,
             source=source,
-            header=_SIGMOID + _UNPACK8,
+            header=_SIGMOID + _UNPACK8 + _UNPACK4,
         )
     return kernel
 
@@ -296,6 +300,195 @@ _RESIDUAL_UP_MIX = """
             s = float(T(s + float(v)));
         }
         o[b * H + c] = T(s / float(C));
+    }
+"""
+
+
+# Router: a dense E x H matrix in the activation dtype, four rows per SIMD
+# group, each thread taking H/32 inputs.
+_ROUTER = """
+    uint t = thread_position_in_grid.x;
+    uint n = thread_position_in_grid.y;
+    uint b = n / (E / 4);
+    uint r0 = (n % (E / 4)) * 4;
+    uint lo = t * (H / 32);
+    const device vec<T, 4>* x4 = (const device vec<T, 4>*)(x + b * H + lo);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint j = 0; j < H / 128; j++) {
+        float4 xv = float4(x4[j]);
+        for (uint k = 0; k < 4; k++) {
+            const device vec<T, 4>* w4 =
+                (const device vec<T, 4>*)(w + size_t(r0 + k) * H + lo);
+            acc[k] += metal::dot(float4(w4[j]), xv);
+        }
+    }
+    for (uint k = 0; k < 4; k++) {
+        float total = simd_sum(acc[k]);
+        if (t == k) l[b * E + r0 + k] = T(total);
+    }
+"""
+
+# Shared expert, first half: silu(gate) * up from the merged [gate | up]
+# matrix (8-bit affine), two channels per SIMD group, and in the last block
+# the one-row shared-expert gate logit.
+_SHARED_ACT = """
+    uint t = thread_position_in_grid.x;
+    uint n = thread_position_in_grid.y;
+    uint b = n / (I / 2 + 1);
+    uint blk = n % (I / 2 + 1);
+    uint lo = t * (H / 32);
+    const device vec<T, 4>* x4 = (const device vec<T, 4>*)(x + b * H + lo);
+    if (blk == I / 2) {
+        float sq = 0.0f;
+        float sx = 0.0f;
+        for (uint j = 0; j < H / 128; j++) {
+            float4 xv = float4(x4[j]);
+            sx += xv.x + xv.y + xv.z + xv.w;
+            sq += metal::dot(q4_unpack8(gw[lo / 4 + j]), xv);
+        }
+        float total = simd_sum(float(gs[lo / GGS]) * sq + float(gb[lo / GGS]) * sx);
+        if (t == 0) sg[b] = T(total);
+        return;
+    }
+    float sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sx = 0.0f;
+    uint rows[4] = {2 * blk, 2 * blk + 1, I + 2 * blk, I + 2 * blk + 1};
+    for (uint j = 0; j < H / 128; j++) {
+        float4 xv = float4(x4[j]);
+        sx += xv.x + xv.y + xv.z + xv.w;
+        for (uint k = 0; k < 4; k++) {
+            sq[k] += metal::dot(q4_unpack8(w[(size_t(rows[k]) * H + lo) / 4 + j]), xv);
+        }
+    }
+    float out[4];
+    for (uint k = 0; k < 4; k++) {
+        uint gi = rows[k] * (H / GS) + lo / GS;
+        out[k] = simd_sum(float(ws[gi]) * sq[k] + float(wb[gi]) * sx);
+    }
+    if (t < 2) {
+        float g = float(T(out[t]));
+        T a = T(g * float(T(q4_sig(g))));
+        act[b * I + 2 * blk + t] = T(float(a) * float(T(out[2 + t])));
+    }
+"""
+
+# 4-bit affine weights: eight values per packed word, low nibble first.
+_UNPACK4 = """
+inline float4 q4_unpack4(uint word) {
+    return float4(float(word & 0xfu), float((word >> 4) & 0xfu),
+                  float((word >> 8) & 0xfu), float((word >> 12) & 0xfu));
+}
+"""
+
+# Routed experts, first half: silu(gate) * up for each picked expert (4-bit
+# affine), two channels per SIMD group. MLX's gathered matmul is
+# latency-bound at decode sizes; this runs the same reads in more threads.
+_EXPERT_ACT = """
+    uint t = thread_position_in_grid.x;
+    uint n = thread_position_in_grid.y;
+    uint blk = n % (I / 2);
+    uint bk = n / (I / 2);
+    uint b = bk / K;
+    size_t e = inds[bk];
+    uint lo = t * (H / 32);
+    const device vec<T, 4>* x4 = (const device vec<T, 4>*)(x + b * H + lo);
+    float sq[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float sx = 0.0f;
+    for (uint j = 0; j < H / 256; j++) {
+        float4 x0 = float4(x4[2 * j]);
+        float4 x1 = float4(x4[2 * j + 1]);
+        sx += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w;
+        for (uint k = 0; k < 4; k++) {
+            size_t at = ((e * I + 2 * blk + (k & 1)) * H + lo) / 8 + j;
+            uint word = (k < 2) ? gw[at] : uw[at];
+            sq[k] += metal::dot(q4_unpack4(word), x0)
+                + metal::dot(q4_unpack4(word >> 16), x1);
+        }
+    }
+    float out[4];
+    for (uint k = 0; k < 4; k++) {
+        size_t gi = (e * I + 2 * blk + (k & 1)) * (H / GS) + lo / GS;
+        float scale = (k < 2) ? float(gs[gi]) : float(us[gi]);
+        float bias = (k < 2) ? float(gb[gi]) : float(ub[gi]);
+        out[k] = simd_sum(scale * sq[k] + bias * sx);
+    }
+    if (t < 2) {
+        float g = float(T(out[t]));
+        T a = T(g * float(T(q4_sig(g))));
+        act[bk * I + 2 * blk + t] = T(float(a) * float(T(out[2 + t])));
+    }
+"""
+
+# MoE output and injection, one SIMD group per four channels: each picked
+# expert's down projection (4-bit affine) weighted by its score, the shared
+# expert's down projection (8-bit affine) and gate, and the injection.
+_MOE_OUT = """
+    uint t = thread_position_in_grid.x;
+    uint n = thread_position_in_grid.y;
+    uint b = n / (H / 4);
+    uint c0 = (n % (H / 4)) * 4;
+    uint ch_mine = t / C;
+    float wk[K];
+    float total = 0.0f;
+    for (uint k = 0; k < K; k++) {
+        wk[k] = metal::precise::exp(picked[b * K + k] - picked[b * K]);
+        total += wk[k];
+    }
+    float s = 0.0f;
+    uint lo = t * (I / 32);
+    for (uint k = 0; k < K; k++) {
+        size_t e = inds[b * K + k];
+        const device vec<T, 4>* a4 =
+            (const device vec<T, 4>*)(eact + (b * K + k) * I + lo);
+        float4 a[I / 128];
+        float sa = 0.0f;
+        for (uint j = 0; j < I / 128; j++) {
+            a[j] = float4(a4[j]);
+            sa += a[j].x + a[j].y + a[j].z + a[j].w;
+        }
+        for (uint ch = 0; ch < 4; ch++) {
+            size_t row = e * H + c0 + ch;
+            float sq = 0.0f;
+            for (uint j = 0; j < I / 256; j++) {
+                uint word = dw[(row * I + lo) / 8 + j];
+                sq += metal::dot(q4_unpack4(word), a[2 * j])
+                    + metal::dot(q4_unpack4(word >> 16), a[2 * j + 1]);
+            }
+            size_t gi = row * (I / DGS) + lo / DGS;
+            float y = simd_sum(float(ds[gi]) * sq + float(db[gi]) * sa);
+            if (ch == ch_mine) {
+                T v = T(float(T(y)) * float(T(wk[k] / total)));
+                s = float(T(s + float(v)));
+            }
+        }
+    }
+    lo = t * (SI / 32);
+    const device vec<T, 4>* a4 = (const device vec<T, 4>*)(sact + b * SI + lo);
+    float4 a[SI / 128];
+    float sa = 0.0f;
+    for (uint j = 0; j < SI / 128; j++) {
+        a[j] = float4(a4[j]);
+        sa += a[j].x + a[j].y + a[j].z + a[j].w;
+    }
+    float shared = 0.0f;
+    for (uint ch = 0; ch < 4; ch++) {
+        uint row = c0 + ch;
+        float sq = 0.0f;
+        for (uint j = 0; j < SI / 128; j++) {
+            sq += metal::dot(q4_unpack8(w[(size_t(row) * SI + lo) / 4 + j]), a[j]);
+        }
+        uint gi = row * (SI / GS) + lo / GS;
+        float y = simd_sum(float(ws[gi]) * sq + float(wb[gi]) * sa);
+        if (ch == ch_mine) shared = y;
+    }
+    if (t < 4 * C) {
+        uint c = c0 + ch_mine;
+        uint g = t % C;
+        T sh = T(float(T(q4_sig(float(sg[b])))) * float(T(shared)));
+        T branch = T(s + float(sh));
+        T gate = T(2.0f * float(T(q4_sig(float(T(float(inj[b * C + g]) / float(C)))))));
+        T prod = T(float(branch) * float(gate));
+        o[b * D + g * H + c] = T(float(x[b * D + g * H + c]) + float(prod));
     }
 """
 
@@ -573,7 +766,12 @@ class _Inject:
 
 
 class _MoE:
-    """Router, routed experts and the shared expert of one decode step."""
+    """Router, routed experts and the shared expert of one decode step.
+
+    The fused tier does every matmul in its own kernels (five launches). A
+    step with an adapter on the shared expert, or a layout the kernels do not
+    cover, keeps MLX's matmuls and fuses only the glue.
+    """
 
     def __init__(self, module: Any, hc_count: int) -> None:
         self.module = module
@@ -583,16 +781,8 @@ class _MoE:
         self.hidden = switch.gate_proj.input_dims
         self.inter = switch.gate_proj.output_dims
         self.hc_count = hc_count
-        gate, up = switch.gate_proj, switch.up_proj
-        self.gate_up = tuple(
-            mx.concatenate([gate[key], up[key]], axis=1)
-            for key in ("weight", "scales", "biases")
-        )
-        mx.eval(*self.gate_up)
-        self.switch_quant = (gate.group_size, gate.bits)
         shared = module.shared_expert
-        self.shared_modules = (shared.gate_proj, shared.up_proj)
-        self.shared_gate_up = _MergedLinear(*self.shared_modules)
+        self.shared_gate_up = _MergedLinear(shared.gate_proj, shared.up_proj)
         self.shared_inter = self.shared_gate_up.bounds[1]
         k, e, h, c = self.top_k, self.num_experts, self.hidden, hc_count
         self.route = _kernel(
@@ -601,12 +791,12 @@ class _MoE:
             ["inds", "picked"],
             f"const uint E = {e}; const uint K = {k};" + _ROUTE,
         )
-        self.swiglu = {
-            width: _kernel(
-                f"q4_swiglu_{width}", ["gu"], ["o"], f"const uint I = {width};" + _SWIGLU
-            )
-            for width in {self.inter, self.shared_inter}
-        }
+        self.shared_swiglu = _kernel(
+            f"q4_swiglu_{self.shared_inter}",
+            ["gu"],
+            ["o"],
+            f"const uint I = {self.shared_inter};" + _SWIGLU,
+        )
         self.combine = _kernel(
             f"q4_moe_inject_{k}_{c}_{h}",
             ["y", "picked", "shared", "sg", "x", "inj"],
@@ -614,6 +804,58 @@ class _MoE:
             f"const uint K = {k}; const uint H = {h}; const uint C = {c}; "
             f"const uint D = {c * h};" + _MOE_INJECT,
         )
+        self.fused = self._fused_supported(module)
+        if self.fused:
+            sgate = module.shared_expert_gate
+            down = _base(shared.down_proj)
+            gs, ggs = self.shared_gate_up.group_size, sgate.group_size
+            egs, dgs = switch.gate_proj.group_size, switch.down_proj.group_size
+            consts = (
+                f"const uint E = {e}; const uint K = {k}; const uint H = {h}; "
+                f"const uint C = {c}; const uint D = {c * h}; "
+            )
+            self.router = _kernel(
+                f"q4_router_{e}_{h}", ["x", "w"], ["l"], consts + _ROUTER
+            )
+            self.expert_act = _kernel(
+                f"q4_expert_act_{k}_{h}_{self.inter}_{egs}",
+                ["x", "inds", "gw", "gs", "gb", "uw", "us", "ub"],
+                ["act"],
+                consts + f"const uint I = {self.inter}; const uint GS = {egs};"
+                + _EXPERT_ACT,
+            )
+            self.shared_act = _kernel(
+                f"q4_shared_act_{h}_{self.shared_inter}_{gs}_{ggs}",
+                ["x", "w", "ws", "wb", "gw", "gs", "gb"],
+                ["act", "sg"],
+                consts
+                + f"const uint I = {self.shared_inter}; const uint GS = {gs}; "
+                f"const uint GGS = {ggs};" + _SHARED_ACT,
+            )
+            self.moe_out = _kernel(
+                f"q4_moe_out_{k}_{c}_{h}_{self.inter}_{dgs}_{self.shared_inter}"
+                f"_{down.group_size}",
+                [
+                    "eact",
+                    "inds",
+                    "dw",
+                    "ds",
+                    "db",
+                    "picked",
+                    "sact",
+                    "w",
+                    "ws",
+                    "wb",
+                    "sg",
+                    "x",
+                    "inj",
+                ],
+                ["o"],
+                consts
+                + f"const uint I = {self.inter}; const uint DGS = {dgs}; "
+                f"const uint SI = {self.shared_inter}; "
+                f"const uint GS = {down.group_size};" + _MOE_OUT,
+            )
 
     @staticmethod
     def supported(module: Any) -> bool:
@@ -628,16 +870,48 @@ class _MoE:
             for p in projections
         ):
             return False
-        gate, up, _ = projections
         shared = module.shared_expert
         return (
-            (gate.bits, gate.group_size) == (up.bits, up.group_size)
-            and _mergeable(shared.gate_proj, shared.up_proj)
+            _mergeable(shared.gate_proj, shared.up_proj)
             and isinstance(_base(shared.down_proj), nn.QuantizedLinear)
             and isinstance(_base(module.shared_expert_gate), nn.QuantizedLinear)
             and module.shared_expert_gate.weight.shape[0] == 1
             and not module.training
             and bool(module.norm_topk_prob)
+        )
+
+    def _fused_supported(self, module: Any) -> bool:
+        """Whether every matrix fits the kernels' own matmuls."""
+        router, sgate = module.gate, module.shared_expert_gate
+        switch = module.switch_mlp
+        down = _base(module.shared_expert.down_proj)
+        h, e, inter = self.hidden, self.num_experts, self.shared_inter
+        gate_up = self.shared_gate_up
+        experts = (switch.gate_proj, switch.up_proj, switch.down_proj)
+        return (
+            type(router) is nn.Linear
+            and "bias" not in router
+            and router.weight.shape == (e, h)
+            and e % 4 == 0
+            and h % 256 == 0
+            and 4 * self.hc_count <= 32
+            and type(sgate) is nn.QuantizedLinear
+            and (sgate.bits, getattr(sgate, "mode", "affine")) == (8, "affine")
+            and "bias" not in sgate
+            and sgate.group_size % (h // 32) == 0
+            and gate_up.bits == 8
+            and gate_up.group_size % (h // 32) == 0
+            and inter % 128 == 0
+            and (down.bits, getattr(down, "mode", "affine")) == (8, "affine")
+            and "bias" not in down
+            and down.group_size % (inter // 32) == 0
+            and down.scales.shape == (h, inter // down.group_size)
+            and all(p.bits == 4 for p in experts)
+            and self.inter % 256 == 0
+            and switch.gate_proj.group_size == switch.up_proj.group_size
+            and switch.gate_proj.group_size % (h // 32) == 0
+            and switch.down_proj.group_size % (self.inter // 32) == 0
+            and switch.down_proj.weight.shape[:2] == (e, h)
         )
 
     def __call__(self, x: mx.array, hyper: mx.array, inj: mx.array) -> mx.array:
@@ -647,41 +921,111 @@ class _MoE:
         dtype = x.dtype
         template = [("T", dtype)]
         k = self.top_k
+        shared_expert = module.shared_expert
+        switch = module.switch_mlp
+        fused = (
+            self.fused
+            and rows <= _MOE_FUSED_MAX_ROWS
+            and module.gate.weight.dtype == dtype
+            and not _lora_parts(
+                (shared_expert.gate_proj, shared_expert.up_proj, shared_expert.down_proj)
+            )
+        )
+        if fused:
+            logits = self.router(
+                inputs=[x, module.gate.weight],
+                template=template,
+                grid=(32, rows * self.num_experts // 4, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(rows, self.num_experts)],
+                output_dtypes=[dtype],
+            )[0]
+        else:
+            logits = module.gate(x)
         inds, picked = self.route(
-            inputs=[module.gate(x)],
+            inputs=[logits],
             template=template,
             grid=(rows * self.num_experts, 1, 1),
             threadgroup=(self.num_experts, 1, 1),
             output_shapes=[(rows, 1, k), (rows, k)],
             output_dtypes=[mx.uint32, mx.float32],
         )
-        group_size, bits = self.switch_quant
-        gate_up = mx.gather_qmm(
-            x[:, :, None, None, :],
-            *self.gate_up,
-            rhs_indices=inds,
-            transpose=True,
-            group_size=group_size,
-            bits=bits,
-        )
-        activated = self.swiglu[self.inter](
-            inputs=[gate_up],
-            template=template,
-            grid=(rows * k * self.inter, 1, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(rows, 1, k, 1, self.inter)],
-            output_dtypes=[dtype],
-        )[0]
-        routed = module.switch_mlp.down_proj(activated, inds)
+        if fused:
+            gate, up, down = switch.gate_proj, switch.up_proj, switch.down_proj
+            expert_act = self.expert_act(
+                inputs=[
+                    x,
+                    inds,
+                    gate.weight,
+                    gate.scales,
+                    gate.biases,
+                    up.weight,
+                    up.scales,
+                    up.biases,
+                ],
+                template=template,
+                grid=(32, rows * k * self.inter // 2, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(rows, k, self.inter)],
+                output_dtypes=[dtype],
+            )[0]
+            merged = self.shared_gate_up
+            sgate = module.shared_expert_gate
+            shared_act, shared_gate = self.shared_act(
+                inputs=[
+                    x,
+                    merged.weight,
+                    merged.scales,
+                    merged.biases,
+                    sgate.weight,
+                    sgate.scales,
+                    sgate.biases,
+                ],
+                template=template,
+                grid=(32, rows * (self.shared_inter // 2 + 1), 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[(rows, self.shared_inter), (rows,)],
+                output_dtypes=[dtype, dtype],
+            )
+            shared_down = _base(shared_expert.down_proj)
+            return self.moe_out(
+                inputs=[
+                    expert_act,
+                    inds,
+                    down.weight,
+                    down.scales,
+                    down.biases,
+                    picked,
+                    shared_act,
+                    shared_down.weight,
+                    shared_down.scales,
+                    shared_down.biases,
+                    shared_gate,
+                    hyper,
+                    inj,
+                ],
+                template=template,
+                grid=(32, rows * self.hidden // 4, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[hyper.shape],
+                output_dtypes=[dtype],
+            )[0]
 
+        expanded = x[:, :, None, None, :]
+        activated = switch.activation(
+            switch.up_proj(expanded, inds), switch.gate_proj(expanded, inds)
+        )
+        routed = switch.down_proj(activated, inds)
         shared_gate_up = self.shared_gate_up(x)
-        shared_modules = (module.shared_expert.gate_proj, module.shared_expert.up_proj)
+        shared_modules = (shared_expert.gate_proj, shared_expert.up_proj)
+        if self.shared_gate_up.stale(*shared_modules):
+            raise RuntimeError("Qwen4 fast decode: shared expert weights were replaced")
         if _lora_parts(shared_modules):
             shared_gate_up = _with_lora(
                 self.shared_gate_up, shared_modules, x, shared_gate_up
             )
-        shared = module.shared_expert.down_proj(
-            self.swiglu[self.shared_inter](
+        shared = shared_expert.down_proj(
+            self.shared_swiglu(
                 inputs=[shared_gate_up],
                 template=template,
                 grid=(rows * self.shared_inter, 1, 1),

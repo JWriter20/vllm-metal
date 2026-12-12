@@ -297,9 +297,12 @@ def main() -> None:
     parser.add_argument("--block-size", type=int, default=848)
     parser.add_argument("--memory-limit-gb", type=int, default=120)
     parser.add_argument("--show-nodes", action="store_true")
+    parser.add_argument("--moe-fused-max-rows", type=int, default=None)
     args = parser.parse_args()
 
     mx.set_memory_limit(args.memory_limit_gb << 30)
+    if args.moe_fused_max_rows is not None:
+        qwen4_fast._MOE_FUSED_MAX_ROWS = args.moe_fused_max_rows
     harness = Harness(
         args.model, num_blocks=args.num_blocks, block_size=args.block_size
     )
