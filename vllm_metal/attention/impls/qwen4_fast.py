@@ -1524,6 +1524,28 @@ def _layer_plan(layer: Any) -> _LayerPlan | None:
     return plan
 
 
+# Verify steps with more packed rows than this stay on the reference path.
+_MAX_VERIFY_ROWS = 64
+
+
+def _verify_spans(hidden_states: mx.array) -> list[int] | None:
+    """The span lengths of a verify-only step, or None for any other step."""
+    from vllm_metal.attention.context import get_context
+
+    ctx = get_context()
+    if ctx is None or ctx.cu_seqlens is None or hidden_states.shape[0] != 1:
+        return None
+    cu = ctx.cu_seqlens
+    rows = hidden_states.shape[1]
+    if (
+        ctx.num_decode_requests != len(cu) - 1
+        or cu[-1] != rows
+        or rows > _MAX_VERIFY_ROWS
+    ):
+        return None
+    return [end - start for start, end in zip(cu, cu[1:])]
+
+
 def fast_layer_call(
     layer: Any,
     reference_call: Any,
@@ -1533,36 +1555,63 @@ def fast_layer_call(
     cache: Any,
     position_ids: Any,
 ) -> mx.array:
-    """One decoder layer of a decode-only step: rows of shape ``(N, 1, C*H)``."""
+    """One decoder layer of a decode-only step: rows of shape ``(N, 1, C*H)``.
+
+    A speculative verify step (decode requests only, ``(1, T, C*H)`` packed
+    spans) also takes this path: the per-token blocks run on its ``T`` rows,
+    while the PLE, GDN and attention modules, which mix the tokens of a
+    request, see the packed spans as the paged context describes them.
+    """
     plan = None
+    spans = None
     if not _enabled:
         pass
-    elif hidden_states.ndim != 3 or hidden_states.shape[1] != 1:
+    elif hidden_states.ndim != 3 or (
+        hidden_states.shape[1] != 1
+        and (spans := _verify_spans(hidden_states)) is None
+    ):
         _count("reference: step with a prefill segment")
     elif hidden_states.dtype not in (mx.bfloat16, mx.float16):
         _count(f"reference: {hidden_states.dtype} activations")
     else:
         plan = _layer_plan(layer)
-        _count("fast" if plan is not None else "reference: unsupported weight layout")
+        if plan is None:
+            _count("reference: unsupported weight layout")
+        else:
+            _count("fast verify" if spans is not None else "fast")
     if plan is None:
         return reference_call(
             layer, hidden_states, input_ids, mask, cache, position_ids
         )
+    packed_shape = hidden_states.shape
+    if spans is not None:
+        hidden_states = hidden_states.reshape(-1, 1, packed_shape[-1])
+
+    def packed(x: mx.array) -> mx.array:
+        return x if spans is None else x.reshape(1, -1, x.shape[-1])
+
+    def unpacked(x: mx.array) -> mx.array:
+        return x if spans is None else x.reshape(-1, 1, x.shape[-1])
+
     if "ple" in layer:
-        hidden_states = hidden_states + layer.ple(hidden_states, input_ids, cache, mask)
-    if _check:
+        hidden_states = hidden_states + unpacked(
+            layer.ple(packed(hidden_states), input_ids, cache, mask)
+        )
+    if _check and spans is None:
         return _checked_layer_call(
             layer, plan, hidden_states, mask, cache, position_ids
         )
     mixed, inj, _ = plan.attn_residual(hidden_states)
     if layer.is_linear:
-        branch = layer.linear_attn(mixed, mask=mask, cache=cache)
+        branch = unpacked(layer.linear_attn(packed(mixed), mask=mask, cache=cache))
     else:
-        branch = layer.self_attn(
-            mixed, mask=mask, cache=cache, position_ids=position_ids
+        branch = unpacked(
+            layer.self_attn(
+                packed(mixed), mask=mask, cache=cache, position_ids=position_ids
+            )
         )
     mixed, inj, hidden_states = plan.mlp_residual(hidden_states, (branch, inj))
-    output = plan.moe(mixed, hidden_states, inj)
+    output = packed(plan.moe(mixed, hidden_states, inj))
     if layer.__dict__.get("_q4_fast_index", 0) % _SUBMIT_EVERY == _SUBMIT_EVERY - 1:
         # Hand the layers built so far to the GPU, so that it runs them while
         # Python builds the next ones; otherwise the whole graph build (about

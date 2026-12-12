@@ -162,6 +162,18 @@ def apply_spec_decode_acceptance(
             return False
         for layer_stash in stash.layers:
             _rescan_layer_to_accepted(state_cache, lazy, layer_stash, committed_rows)
+        # One submission for every layer's re-scan.
+        mx.eval(
+            [
+                state
+                for layer_stash in stash.layers
+                for state in (
+                    state_cache.pending_recurrent_states[layer_stash.cache_idx],
+                    state_cache.pending_conv_states[layer_stash.cache_idx],
+                )
+                if state is not None
+            ]
+        )
         return True
     finally:
         state_cache.spec_verify_stash = None
@@ -293,7 +305,3 @@ def _rescan_layer_to_accepted(
         updated_conv = _merge_state_rows(conv, conv_slots, updated_conv, slot_ids)
         slot_ids = conv_slots
     state_cache.set_pending_conv_state(layer_stash.cache_idx, slot_ids, updated_conv)
-    mx.eval(
-        state_cache.pending_recurrent_states[layer_stash.cache_idx],
-        state_cache.pending_conv_states[layer_stash.cache_idx],
-    )

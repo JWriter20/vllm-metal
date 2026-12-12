@@ -24,13 +24,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
+import numpy as np
 from vllm.logger import init_logger
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_metal.v1.proposer import NoOwnKVProposer, ProposeContext
 
 if TYPE_CHECKING:
-    from vllm_metal.v1.model_runner import MetalModelRunner
+    from vllm_metal.v1.model_runner import MetalModelRunner, RequestState
 
 logger = init_logger(__name__)
 
@@ -110,6 +111,7 @@ class Qwen4MTPProposer(NoOwnKVProposer):
         self._lm_head = (
             _unwrap(lm_head) if lm_head is not None else self._embed.as_linear
         )
+        self._vocab_size = int(runner._vocab_size)
         self._capture = _HiddenCapture()
         self._capture.install(inner.hyper_connection_mixer)
         self._sessions: dict[str, _Session] = {}
@@ -162,16 +164,51 @@ class Qwen4MTPProposer(NoOwnKVProposer):
         logits_hidden, state = self._forward(session, ids, rows[None], position)
         session.seed = (logits_hidden, state, position + len(tokens) - 1)
 
-    def _draft(self, session: _Session, num_drafts: int) -> mx.array | None:
+    def _draft(
+        self, session: _Session, num_drafts: int, state: RequestState
+    ) -> mx.array | None:
+        """Greedy drafts under the request's presence and frequency penalties.
+
+        The target samples from penalized logits, so a draft that repeats an
+        output token would mostly be rejected; the drafts see the same
+        penalties, counting earlier drafts as output.
+        """
         if session.seed is None or num_drafts <= 0:
             return None
-        logits_hidden, state, position = session.seed
-        token = mx.argmax(self._lm_head(logits_hidden), axis=-1).astype(mx.int32)
+        sp = state.sampling_params
+        counts = None
+        if sp.presence_penalty or sp.frequency_penalty:
+            output = state.token_ids[state.prompt_len :]
+            vocab = self._vocab_size
+            ids, freq = np.unique(
+                np.array([t for t in output if 0 <= t < vocab], np.int64),
+                return_counts=True,
+            )
+            counts = mx.zeros((vocab,), dtype=mx.float32)
+            if ids.size:
+                counts[mx.array(ids, dtype=mx.int32)] = mx.array(freq, mx.float32)
+
+        def pick(logits_hidden: mx.array) -> mx.array:
+            nonlocal counts
+            logits = self._lm_head(logits_hidden)
+            if counts is None:
+                return mx.argmax(logits, axis=-1).astype(mx.int32)
+            values = logits[0, 0, : counts.shape[0]].astype(mx.float32)
+            values = values - sp.frequency_penalty * counts
+            values = values - sp.presence_penalty * (counts > 0)
+            token = mx.argmax(values).astype(mx.int32)
+            counts = counts + (mx.arange(counts.shape[0]) == token)
+            return token.reshape(1, 1)
+
+        logits_hidden, hidden, position = session.seed
+        token = pick(logits_hidden)
         drafts = [token]
         for step in range(1, num_drafts):
-            logits_hidden, state = self._forward(session, token, state, position + step)
+            logits_hidden, hidden = self._forward(
+                session, token, hidden, position + step
+            )
             session.drafted += 1
-            token = mx.argmax(self._lm_head(logits_hidden), axis=-1).astype(mx.int32)
+            token = pick(logits_hidden)
             drafts.append(token)
         return mx.concatenate(drafts, axis=1)[0]
 
@@ -255,7 +292,7 @@ class Qwen4MTPProposer(NoOwnKVProposer):
                 # Verification also emits a correction or bonus token.
                 cap = min(cap, max(0, max_tokens - state.generated_tokens - 1))
             session = self._sessions.get(req_id)
-            draft = None if session is None else self._draft(session, cap)
+            draft = None if session is None else self._draft(session, cap, state)
             if draft is not None:
                 req_ids.append(req_id)
                 drafts.append(draft)
