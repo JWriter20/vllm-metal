@@ -432,6 +432,25 @@ class TestRuntimeUsesThePlan:
 
 
 class TestHybridPatchModel:
+    def test_qwen4_fast_decode_switch_leaves_other_families_alone(
+        self, monkeypatch
+    ) -> None:
+        from vllm_metal.attention.impls import qwen4_fast
+
+        monkeypatch.setenv("VLLM_METAL_QWEN4_FAST_DECODE", "1")
+        monkeypatch.setattr(qwen4_fast, "_enabled", False)
+        runtime = _make_runtime()
+        initialize_hybrid_runtime(runtime, 2)
+        model = _FakeModel("sasa")
+        layer_classes = [type(layer) for layer in model.layers]
+
+        runtime.patch_model(model)
+
+        assert not runtime.decode_rows_as_batch
+        assert not qwen4_fast.enabled()
+        assert [type(layer) for layer in model.layers] == layer_classes
+        assert model.layers[0].linear_attn._q4_fast_plan is None
+
     def test_installs_family_wrappers_at_plan_cache_indices(self) -> None:
         runtime = _make_runtime()
         initialize_hybrid_runtime(runtime, 2)

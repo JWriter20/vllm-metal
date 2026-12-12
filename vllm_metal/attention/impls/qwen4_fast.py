@@ -23,7 +23,6 @@ from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
-
 from vllm.logger import init_logger
 
 from vllm_metal.attention.patching import find_layers

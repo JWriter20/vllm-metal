@@ -91,6 +91,15 @@ def _small_quantized_model():
     return model
 
 
+def test_switch_is_off_by_default(monkeypatch) -> None:
+    from vllm_metal import envs
+
+    monkeypatch.delenv("VLLM_METAL_QWEN4_FAST_DECODE", raising=False)
+    monkeypatch.delenv("VLLM_METAL_QWEN4_FAST_DECODE_CHECK", raising=False)
+    assert envs.VLLM_METAL_QWEN4_FAST_DECODE is False
+    assert envs.VLLM_METAL_QWEN4_FAST_DECODE_CHECK is False
+
+
 def _assert_close(got: mx.array, want: mx.array, steps: float) -> None:
     want32 = np.array(want.astype(mx.float32))
     got32 = np.array(got.astype(mx.float32)).reshape(want32.shape)
@@ -215,7 +224,11 @@ def _use_adapters(punica: PunicaWrapperMLX, rows: tuple[int, ...]) -> None:
     [
         ((0, 0, 0), True, True),
         ((ADAPTER_SHARED_EXPERT, 0, ADAPTER_SHARED_EXPERT), True, False),
-        ((ADAPTER_EVERYWHERE, 0, ADAPTER_SHARED_EXPERT, ADAPTER_EVERYWHERE), False, False),
+        (
+            (ADAPTER_EVERYWHERE, 0, ADAPTER_SHARED_EXPERT, ADAPTER_EVERYWHERE),
+            False,
+            False,
+        ),
         ((ADAPTER_EVERYWHERE,), False, False),
     ],
 )
