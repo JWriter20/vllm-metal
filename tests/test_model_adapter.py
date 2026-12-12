@@ -41,6 +41,24 @@ def _reset_env(monkeypatch: pytest.MonkeyPatch):
     reset_config()
 
 
+class TestNativeMultimodalFamily:
+    @pytest.mark.parametrize(
+        ("model_type", "architecture"),
+        [
+            ("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration"),
+            # vllm-metal's config shim serves a qwen4_moe checkpoint as qwen4_exp.
+            ("qwen4_exp", "Qwen4MoeForConditionalGeneration"),
+            ("qwen4_moe", "Qwen4MoeForConditionalGeneration"),
+            ("qwen4_exp", "Qwen4ExpForConditionalGeneration"),
+        ],
+    )
+    def test_qwen_image_models_share_the_qwen3_vl_adapter(
+        self, model_type: str, architecture: str
+    ) -> None:
+        hf_config = SimpleNamespace(model_type=model_type, architectures=[architecture])
+        assert DefaultModelAdapter()._native_multimodal_family(hf_config) == "qwen3_vl"
+
+
 class TestShouldForceTextBackbone:
     """Tests for should_force_text_backbone()."""
 

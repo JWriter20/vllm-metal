@@ -93,6 +93,12 @@ class PagedAttentionContext:
     # ``(3, 1, seg_len)`` array.  ``None`` for the whole field skips
     # per-segment handling entirely.
     segment_positions: list[Any] | None = None
+    # Per-segment ``(positions (3, prompt_len), delta)`` of multimodal
+    # requests, for layers that need the position of a token outside this
+    # step (QSA block keys): prompt token ``i`` sits at ``positions[:, i]``
+    # and a generated token ``i`` at ``i + delta`` on every axis. ``None``
+    # entries, or ``None`` for the field, mean position ``i``.
+    request_positions: list[Any] | None = None
     # Per-segment half-open absolute prompt ranges [start, end) of image soft
     # tokens, aligned with ``cu_seqlens`` (decode segments and text prefill
     # are ``None``).  ``None`` for the whole field: no segment needs

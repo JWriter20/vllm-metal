@@ -40,6 +40,9 @@ class PagedAttentionRuntimeBase:
     # and takes a slower, position-exact path for it (mlx-vlm's Qwen4). The
     # runtime's wrappers must accept ``(N, 1, D)`` hidden states.
     decode_rows_as_batch: bool = False
+    # A layer needs the position of tokens outside the step (QSA block keys),
+    # so the runner keeps each multimodal request's prompt positions.
+    needs_prompt_positions: bool = False
 
     def _require_initialized(self, caller: str) -> Any:
         if self._cache is None:
