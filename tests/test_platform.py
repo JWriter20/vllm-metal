@@ -2731,26 +2731,37 @@ class TestMetalPlatform:
 
 
 class TestQwen4HybridHook:
-    @pytest.mark.parametrize(("max_model_len", "shown"), [(None, 4096), (2049, 2049)])
-    def test_context_above_the_qwen4_cap_rejects(
-        self, tmp_path, max_model_len, shown
+    @pytest.mark.parametrize(("max_model_len", "value_size"), [(4096, 32), (19, 16)])
+    def test_context_past_the_indexer_budget_is_served(
+        self, tmp_path, max_model_len, value_size
     ) -> None:
+        """Contexts longer than the QSA budget run sparse attention, and the KV
+        page reserves room for the indexer keys beside the values. A server
+        capped within the budget (16 tokens and the open block) keeps none."""
         (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
-        engine_args = EngineArgs(
-            model=str(tmp_path), skip_tokenizer_init=True, max_model_len=max_model_len
-        )
         reset_config()
+        from vllm.config import set_current_vllm_config
+        from vllm.v1.kv_cache_interface import AttentionSpec as _AttentionSpec
+
+        from vllm_metal.attention.synthetic_backend import MetalBackend
+
         try:
-            with pytest.raises(NotImplementedError) as excinfo:
-                engine_args.create_engine_config()
+            vllm_config = EngineArgs(
+                model=str(tmp_path),
+                skip_tokenizer_init=True,
+                max_model_len=max_model_len,
+            ).create_engine_config()
+            with set_current_vllm_config(vllm_config):
+                spec = MetalBackend.customize_spec(
+                    _AttentionSpec(
+                        block_size=16, num_kv_heads=2, head_size=16, dtype=torch.float16
+                    )
+                )
         finally:
             reset_config()
 
-        assert str(excinfo.value) == (
-            f"vllm-metal does not support max_model_len={shown} for the 'qwen4' "
-            "hybrid family: it serves at most 2048 tokens per request. Pass "
-            "--max-model-len 2048 or less."
-        )
+        assert vllm_config.model_config.max_model_len == max_model_len
+        assert (spec.head_size, spec.head_size_v) == (16, value_size)
 
     def test_qwen4_moe_resolves_to_qwen4_exp_with_float32_state(self, tmp_path) -> None:
         (tmp_path / "config.json").write_text(json.dumps(_TINY_QWEN4_MOE_CONFIG))
@@ -2766,7 +2777,6 @@ class TestQwen4HybridHook:
         assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
         assert model_config.hf_text_config.model_type == "qwen4_exp_text"
         assert vllm_config.cache_config.mamba_ssm_cache_dtype == "float32"
-        assert vllm_config.cache_config.enable_prefix_caching is False
 
 
 class TestKvBudgetBytes:

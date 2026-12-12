@@ -64,6 +64,7 @@ class MetalPagedKVCache:
             )
         cache._upstream_block_sizes = [spec.block_size for spec in specs]
         keys, values, key_scales, value_scales, zeros = [], [], [], [], []
+        index_raw, index_block = [], []
         for name, spec in zip(names, specs, strict=True):
             # Without a compiled kernel, the first request would fail to load
             # one and take down EngineCore.
@@ -98,10 +99,24 @@ class MetalPagedKVCache:
                 zeros.append(zp)
             else:
                 key, value = kv.split((spec.head_size, spec.head_size_v), dim=-1)
+                if spec.head_size_v > spec.head_size:
+                    # QSA: indexer keys ride behind the values (impls.qsa).
+                    value, index = value.split(
+                        (spec.head_size, spec.head_size_v - spec.head_size), dim=-1
+                    )
+                    index_raw.append(index[:, :, 0:1])
+                    index_block.append(index[:, :, 1:2])
             keys.append(key)
             values.append(value)
         cache.key_caches = storage.views(keys)
         cache.value_caches = storage.views(values)
+        if index_raw:
+            if len(index_raw) != len(names):
+                raise NotImplementedError(
+                    "indexer keys must ride on every attention layer or none"
+                )
+            cache.index_raw_caches = storage.views(index_raw)
+            cache.index_block_caches = storage.views(index_block)
         if turboquant:
             cache.key_scale_caches = storage.views(key_scales)
             cache.value_scale_caches = storage.views(value_scales)
@@ -188,6 +203,9 @@ class MetalPagedKVCache:
         self.key_scale_caches: list[mx.array] = []
         self.value_scale_caches: list[mx.array] = []
         self.key_zero_caches: list[mx.array] = []  # asymmetric K zero_point
+        # QSA indexer keys per token and per block; None without an indexer.
+        self.index_raw_caches = None
+        self.index_block_caches = None
 
     def group_index_for_layer(self, layer_idx: int) -> int:
         """Return the vLLM cache-group index for ``layer_idx``."""

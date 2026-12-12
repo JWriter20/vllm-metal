@@ -170,7 +170,7 @@ and refuses image, video and audio input.
 | LFM2 / LFM2.5 | ✅ | 🔵 | Hybrid SDPA + ShortConv | ✅ | `LiquidAI/LFM2.5-1.2B-Instruct` |
 | LFM3 | 🔵 | | Hybrid full/sliding SDPA + ShortConv | ✅ | `LiquidAI/LFM3-1.7B-MLX-4bit` |
 | Inkling 2 Mini | 🔵 | | Looped relative-position GQA + short convolutions; GQA decode + tiled prefill | ✅ | `thinkingmachines/Inkling-2-Mini` |
-| Qwen4 (35B-A3B) | 🔵 | | Hybrid SDPA + GDN linear (MoE) + per-layer n-gram embedding, up to 2,048 tokens | ❌ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
+| Qwen4 (35B-A3B) | 🔵 | | Hybrid sparse SDPA (QSA) + GDN linear (MoE) + per-layer n-gram embedding | ✅ | `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` |
 | Nemotron-H (Nemotron 3.5 Lightning) | 🔵 | | Hybrid SDPA + Mamba-2 (MoE) | ❌ | `mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit` |
 | Granite 4.0-h-micro | 🔵 | | Hybrid SDPA + Mamba-2 | ❌ | `mlx-community/granite-4.0-h-micro-4bit` |
 | Gemma 4 | ✅ | | GQA + per-layer sliding window + YOCO | ✅ | `mlx-community/gemma-4-e2b-it-4bit` |
@@ -226,11 +226,12 @@ the server refuses to start with `VLLM_METAL_DISABLE_GQA_DECODE=1`.
 Qwen4-35B-A3B supports text generation from MLX-VLM-layout checkpoints such as
 `mlx-community/Qwen4-35B-A3B-oQ4e-mtp` and from the original
 `Qwen/Qwen4-35B-A3B` weights; MLX-LM-layout checkpoints such as
-`mlx-community/Qwen4-35B-A3B-4bit` do not load. Pass `--max-model-len 2048` or
-less; the server refuses to start above 2,048 tokens. The checkpoint ships no
-chat template, so chat requests need `--chat-template`. Images, speculative
-decoding (including MTP) and KV offloading are unsupported, and prefix caching
-is turned off.
+`mlx-community/Qwen4-35B-A3B-4bit` do not load. Rows whose context exceeds the
+indexer budget (2,048 tokens plus the open block) attend only the blocks the
+indexer selects, so `--max-model-len` is not capped; the indexer keys take a
+quarter more KV cache per token. Checkpoints that ship no chat template need
+`--chat-template`. Images, speculative decoding (including MTP), TurboQuant and
+KV offloading are unsupported.
 
 LFM3-Audio accepts waveform input through the offline API and audio chat
 requests, resampled to 16 kHz mono. Clips must be nonempty and at most

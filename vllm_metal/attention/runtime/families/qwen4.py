@@ -90,11 +90,9 @@ PLE_STATE_KIND = StateKindSpec(
     tp_replicated=True,
 )
 
-# QSA selects every key while a query sees at most 2,051 tokens, so the paged
-# runtime serves its indexed attention as dense attention up to this length.
-QWEN4_FAMILY = StateFamilySpec(
-    label="qwen4", supports_prefix_caching=False, max_model_len=2048
-)
+# Rows whose context fits the indexer budget (2,051 tokens) attend densely;
+# longer rows go through the paged QSA kernel (``attention/impls/qsa.py``).
+QWEN4_FAMILY = StateFamilySpec(label="qwen4", supports_prefix_caching=True)
 
 
 def build_qwen4_hybrid_plan(

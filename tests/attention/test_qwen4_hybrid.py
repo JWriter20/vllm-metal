@@ -29,6 +29,7 @@ from vllm_metal.attention.context import (
     clear_context,
     set_context,
 )
+from vllm_metal.attention.impls import qsa
 from vllm_metal.attention.impls.linear import GDNPagedAttentionWrapper
 from vllm_metal.attention.impls.ple import PLEPagedWrapper
 from vllm_metal.attention.impls.sdpa_wrapper import SDPAPagedAttentionWrapper
@@ -278,7 +279,7 @@ class TestPLEPagedWrapper:
         )
         runtime = HybridPagedAttentionRuntime(hybrid_plan=plan, dtype=mx.float32)
         initialize_hybrid_runtime(
-            runtime, 40, block_size=16, num_kv_heads=2, head_dim=64
+            runtime, 40, block_size=16, num_kv_heads=2, head_dim=64, index_key_dim=32
         )
         patched = runtime.patch_model(paged_lm.model)
         num_kv_groups = len(runtime.kv_scheduler_group_indices())
@@ -452,6 +453,239 @@ class TestQwen4Runtime:
         assert isinstance(model.layers[3].self_attn, SDPAPagedAttentionWrapper)
         assert ple_cache.conv_states[0].shape[1:] == (9, 64)
         assert ple_cache.recurrent_states[0].shape[1:] == (2,)
+
+
+class TestQSAPaged:
+    """Rows past the indexer budget attend only the blocks the indexer picks.
+
+    The tiny model's budget is 16 tokens: contexts past 19 tokens are sparse.
+    """
+
+    @staticmethod
+    def _run(runtime, reference_lm, paged_lm, tokens, steps, kv_blocks, state_rows):
+        """Logits of mlx-vlm and of the paged runtime, per request and step.
+
+        ``steps`` are ``(requests, token counts, decode requests)``; a request
+        first seen with a block table that another request filled starts at the
+        length of that shared prefix (``state_rows`` holds its checkpoint).
+        """
+        num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        starts = {req: start for req, (start, _) in tokens.items()}
+        offsets = dict(starts)
+        reference_caches = {}
+        reference_offsets = dict(starts)
+        expected = []
+        for step_requests, counts, _ in steps:
+            for req, n in zip(step_requests, counts, strict=True):
+                ids = tokens[req][1]
+                if req not in reference_caches:
+                    reference_caches[req] = reference_lm.make_cache()
+                    if starts[req]:
+                        reference_lm.model(
+                            mx.array([ids[: starts[req]]]), cache=reference_caches[req]
+                        )
+                start = reference_offsets[req]
+                reference_offsets[req] += n
+                expected.append(
+                    np.array(
+                        reference_lm.lm_head(
+                            reference_lm.model(
+                                mx.array([ids[start : start + n]]),
+                                cache=reference_caches[req],
+                            )
+                        )
+                    )
+                )
+
+        actual = []
+        for step_requests, counts, num_decode in steps:
+            segments = [
+                tokens[req][1][offsets[req] : offsets[req] + n]
+                for req, n in zip(step_requests, counts, strict=True)
+            ]
+            positions = [
+                (req, pos)
+                for req, n in zip(step_requests, counts, strict=True)
+                for pos in range(offsets[req], offsets[req] + n)
+            ]
+            groups = tuple(
+                PagedKVGroupContext(
+                    slot_mapping=[
+                        kv_blocks[req][g][pos // 16] * 16 + pos % 16
+                        for req, pos in positions
+                    ],
+                    block_tables=[kv_blocks[req][g] for req in step_requests],
+                    block_size=16,
+                )
+                for g in range(num_kv_groups)
+            )
+            ctx = PagedAttentionContext(
+                slot_mapping=groups[0].slot_mapping,
+                block_tables=groups[0].block_tables,
+                kv_groups=groups,
+                context_lens=[
+                    offsets[req] + n
+                    for req, n in zip(step_requests, counts, strict=True)
+                ],
+                offsets=[offsets[req] for req in step_requests],
+                cu_seqlens=list(accumulate(counts, initial=0)),
+                num_decode_requests=num_decode,
+                num_decode_tokens=num_decode,
+                max_decode_context_len=max(
+                    (offsets[req] + 1 for req in step_requests[:num_decode]), default=0
+                ),
+            )
+            runtime.populate_step_context(
+                req_ids=list(step_requests),
+                ctx=ctx,
+                state_block_ids=[state_rows[req] for req in step_requests],
+                step_positions=[
+                    (offsets[req], n)
+                    for req, n in zip(step_requests, counts, strict=True)
+                ],
+            )
+            set_context(ctx)
+            try:
+                logits = paged_lm.lm_head(
+                    paged_lm.model(
+                        mx.array([[t for segment in segments for t in segment]]),
+                        cache=[OffsetCache(max(ctx.offsets)) for _ in range(8)],
+                    )
+                )
+                outputs = [logits]
+                runtime.extend_forward_eval_outputs(outputs)
+                mx.eval(*outputs)
+            finally:
+                clear_context()
+            runtime.materialize_pending_state()
+            assert ctx.qsa_plans
+            for req, n in zip(step_requests, counts, strict=True):
+                offsets[req] += n
+            actual += [
+                np.array(logits[:, start:end])
+                for start, end in pairwise(ctx.cu_seqlens)
+            ]
+        return expected, actual
+
+    @staticmethod
+    def _models(*, prefix_caching: bool):
+        mx.random.seed(11)
+        reference = _tiny_qwen4_model()
+        _randomize(reference)
+        paged = _tiny_qwen4_model()
+        paged.update(reference.parameters())
+        reference_lm, paged_lm = reference.language_model, paged.language_model
+        plan = build_hybrid_runtime_plan(
+            asdict(paged_lm.args), 8, (torch.float32, torch.float32)
+        )
+        runtime = HybridPagedAttentionRuntime(
+            hybrid_plan=plan, dtype=mx.float32, prefix_caching=prefix_caching
+        )
+        initialize_hybrid_runtime(
+            runtime,
+            128,
+            block_size=16,
+            num_kv_heads=2,
+            head_dim=64,
+            index_key_dim=32,
+            prefix_caching=prefix_caching,
+        )
+        runtime.patch_model(paged_lm.model)
+        return runtime, reference_lm, paged_lm
+
+    @pytest.mark.parametrize("score_kernel_rows", [64, 0])
+    def test_long_requests_match_mlx_vlm_through_chunks_and_decode(
+        self, monkeypatch, score_kernel_rows
+    ) -> None:
+        # Decode-sized steps score blocks in one kernel; prefill-sized ones
+        # with a matrix product. Zero sends every step down the second path.
+        monkeypatch.setattr(qsa, "_SCORE_KERNEL_MAX_ROWS", score_kernel_rows)
+        runtime, reference_lm, paged_lm = self._models(prefix_caching=False)
+        num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        num_state_groups = len(runtime.state_scheduler_group_indices())
+        requests = ("long", "short", "late")
+        pages = 8
+        kv_blocks = {
+            req: [
+                [pages * (len(requests) * g + r) + i for i in range(pages)]
+                for g in range(num_kv_groups)
+            ]
+            for r, req in enumerate(requests)
+        }
+        first_state = pages * len(requests) * num_kv_groups
+        state_rows = {
+            req: [
+                [first_state + r * num_state_groups + g]
+                for g in range(num_state_groups)
+            ]
+            for r, req in enumerate(requests)
+        }
+        rng = np.random.default_rng(3)
+        tokens = {req: (0, rng.integers(9, 500, size=120).tolist()) for req in requests}
+        # Steps split blocks of four, mix dense and sparse rows, and decode both.
+        steps = [
+            (("long", "short"), (30, 5), 0),
+            (("long", "short"), (41, 1), 0),
+            (("short", "long", "late"), (1, 1, 22), 2),
+            (("long", "short", "late"), (1, 1, 1), 3),
+            (("long", "late"), (1, 37), 1),
+            (("long", "late"), (1, 1), 2),
+            (("late", "long"), (1, 1), 2),
+            (("late", "long"), (1, 1), 2),
+        ]
+        expected, actual = self._run(
+            runtime, reference_lm, paged_lm, tokens, steps, kv_blocks, state_rows
+        )
+        for want, got in zip(expected, actual, strict=True):
+            np.testing.assert_allclose(got, want, atol=2e-3)
+
+    def test_decode_grows_past_the_budget_and_a_cached_prefix_is_reused(self) -> None:
+        """A request that decodes from dense into sparse rows pools the blocks
+        its dense steps completed, and so does a request that restores that
+        request's first page, checkpointed by a decode step, from the prefix
+        cache."""
+        runtime, reference_lm, paged_lm = self._models(prefix_caching=True)
+        num_kv_groups = len(runtime.kv_scheduler_group_indices())
+        num_state_groups = len(runtime.state_scheduler_group_indices())
+        pages = 4
+        kv_blocks = {
+            "grow": [
+                [pages * 2 * g + i for i in range(pages)] for g in range(num_kv_groups)
+            ]
+        }
+        # "fork" shares the first page of "grow" in every group.
+        kv_blocks["fork"] = [
+            [table[0], *(pages * 2 * g + pages + i for i in range(1, pages))]
+            for g, table in enumerate(kv_blocks["grow"])
+        ]
+        first_state = pages * 2 * num_kv_groups
+        state_rows = {
+            "grow": [
+                [first_state + 3 * g, first_state + 3 * g + 1]
+                for g in range(num_state_groups)
+            ]
+        }
+        state_rows["fork"] = [
+            [row[0], first_state + 3 * g + 2]
+            for g, row in enumerate(state_rows["grow"])
+        ]
+        rng = np.random.default_rng(5)
+        grow = rng.integers(9, 500, size=40).tolist()
+        fork = grow[:16] + rng.integers(9, 500, size=24).tolist()
+        tokens = {"grow": (0, grow), "fork": (16, fork)}
+        steps = [
+            (("grow",), (14,), 0),
+            (("grow",), (1,), 1),
+            (("grow",), (1,), 1),  # ends the page: its state is the checkpoint
+            (("grow", "fork"), (1, 2), 1),
+            *[(("grow", "fork"), (1, 1), 2)] * 3,  # both cross the budget
+            *[(("fork", "grow"), (1, 1), 2)] * 6,
+        ]
+        expected, actual = self._run(
+            runtime, reference_lm, paged_lm, tokens, steps, kv_blocks, state_rows
+        )
+        for want, got in zip(expected, actual, strict=True):
+            np.testing.assert_allclose(got, want, atol=2e-3)
 
 
 class TestPackedDecodeRows:
