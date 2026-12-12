@@ -11,7 +11,7 @@ Key contracts:
 - Outputs align with scheduler expectations for paged prefill and decode.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib.metadata import entry_points
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, cast
@@ -63,6 +63,7 @@ from vllm_metal.attention.impls.gdn_lazy import GDNLazyKernels
 from vllm_metal.attention.impls.gdn_spec import apply_spec_decode_acceptance
 from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.impls.mm_prefix import image_block_path
+from vllm_metal.attention.impls.ple import apply_ple_spec_acceptance
 from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
 from vllm_metal.attention.runtime.hybrid import HybridPagedAttentionRuntime
 from vllm_metal.attention.runtime.hybrid_plan import HybridRuntimePlan
@@ -589,7 +590,7 @@ class MetalModelRunner:
                 if self.hybrid_runtime_plan is not None
                 else None
             )
-            if family != "gdn":
+            if family not in ("gdn", "qwen4"):
                 return (
                     "window mode does not support non-GDN hybrid state "
                     f"families (this target is {family!r})"
@@ -836,10 +837,13 @@ class MetalModelRunner:
         self,
         decode_reqs: list[tuple[str, RequestState]],
         prefill_pack: list[PrefillRequest],
+        spec_tokens: Mapping[str, Sequence[int]] | None = None,
     ) -> list[tuple[int | None, int]]:
+        # A decode request verifying drafts packs 1 + len(drafts) rows.
         entries: list[tuple[int | None, int]] = []
-        for _, state in decode_reqs:
-            entries.append((state.lora_id, 1))
+        for req_id, state in decode_reqs:
+            drafts = spec_tokens.get(req_id, ()) if spec_tokens else ()
+            entries.append((state.lora_id, 1 + len(drafts)))
         for pr in prefill_pack:
             entries.append((pr.lora_id, len(pr.token_ids)))
         return entries
@@ -1408,6 +1412,18 @@ class MetalModelRunner:
             return
         if Gemma4MTPAssistantSource.is_gemma4_mtp(spec):
             self._drafter = Gemma4MTPProposer(self)
+        elif (
+            spec.method == "mtp"
+            and self.hybrid_runtime_plan is not None
+            and self.hybrid_runtime_plan.family.label == "qwen4"
+        ):
+            from vllm_metal.v1.qwen4_mtp import Qwen4MTPProposer
+
+            if not isinstance(self._drafter, Qwen4MTPProposer):
+                self._drafter = Qwen4MTPProposer.build(self)
+            self._spec_decode_controller.allow_sampled = (
+                envs.VLLM_METAL_SPEC_SAMPLED_VERIFY
+            )
         elif spec.method in ("dflash", "dspark"):
             from vllm_metal.v1.block_draft_proposer import BlockDraftProposer
 
@@ -1526,6 +1542,7 @@ class MetalModelRunner:
         if isinstance(hybrid_runtime, HybridPagedAttentionRuntime):
             for state_cache in hybrid_runtime.state_caches:
                 state_cache.spec_verify_stash = None
+                state_cache.ple_verify_stash = None
         num_decode_tokens = sum(segment.num_query_tokens for segment in decode_segments)
         has_pooling_work = self._has_paged_pooling_work(prefill_reqs, decode_reqs)
 
@@ -2060,11 +2077,22 @@ class MetalModelRunner:
                 if segment.draft_token_ids
             ]
             if spec_items:
-                spec_token_ids = self._spec_decode_controller.verify_greedy(
-                    logits,
-                    [req for _, req, _ in spec_items],
-                    [segment for _, _, segment in spec_items],
-                )
+                controller = self._spec_decode_controller
+                spec_reqs = [req for _, req, _ in spec_items]
+                spec_segments = [segment for _, _, segment in spec_items]
+                if controller.allow_sampled and controller.needs_sampled_verify(
+                    spec_reqs
+                ):
+                    spec_token_ids = controller.verify_sampled(
+                        logits,
+                        spec_reqs,
+                        spec_segments,
+                        next_native_rng_key=self._next_native_sample_key,
+                    )
+                else:
+                    spec_token_ids = controller.verify_greedy(
+                        logits, spec_reqs, spec_segments
+                    )
                 for (decode_index, _, _), sampled_ids in zip(
                     spec_items,
                     spec_token_ids,
@@ -2169,6 +2197,8 @@ class MetalModelRunner:
                     apply_spec_decode_acceptance(
                         state_cache, GDNLazyKernels.shared(), committed_rows
                     )
+                if state_cache.ple_verify_stash is not None:
+                    apply_ple_spec_acceptance(state_cache, committed_rows)
 
         # ---- prompt logprobs for requests that asked for them ----
         self._gather_prefill_prompt_logprobs(
@@ -3296,7 +3326,13 @@ class MetalModelRunner:
         if self._paged_attention_runtime is not None and batch.has_paged_work():
             prefill_pack = self._build_prefill_pack(batch)
             self._lora.prepare_step(
-                self._paged_lora_routing(batch.paged_decode_reqs, prefill_pack)
+                self._paged_lora_routing(
+                    batch.paged_decode_reqs,
+                    prefill_pack,
+                    self._spec_decode_controller.active_spec_decode_tokens(
+                        scheduler_output
+                    ),
+                )
             )
             self._start_paged_forward(
                 batch,

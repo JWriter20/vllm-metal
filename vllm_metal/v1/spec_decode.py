@@ -3,15 +3,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 import mlx.core as mx
 from vllm.v1.core.sched.output import SchedulerOutput
 
+from vllm_metal.metal import get_ops
 from vllm_metal.v1.gemma4_mtp import Gemma4MTPDraftSeed
-from vllm_metal.v1.sampling_batch import GREEDY_TEMPERATURE_EPS
+from vllm_metal.v1.sampling_batch import (
+    GREEDY_TEMPERATURE_EPS,
+    SamplingBatch,
+    native_sampling_key,
+)
 
 if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
@@ -76,6 +81,11 @@ class PagedDecodeSegment:
 class SpeculativeDecodeController:
     """Owns Metal's current target-side speculative decode contract."""
 
+    # Whether sampled requests (temperature, top-k/top-p/min-p, penalties,
+    # structured output) may draft; their drafts go through
+    # :meth:`verify_sampled`. Off: greedy requests only.
+    allow_sampled: bool = False
+
     @staticmethod
     def active_spec_decode_tokens(
         scheduler_output: SchedulerOutput,
@@ -136,21 +146,21 @@ class SpeculativeDecodeController:
         # accept would silently corrupt their recurrent state — and the other
         # speculators are not validated on hybrid targets yet.
         if active_spec_tokens and is_hybrid:
-            if hybrid_family is not None and hybrid_family != "gdn":
-                raise NotImplementedError(
-                    "Speculative decode verification for hybrid models on "
-                    f"Metal is implemented for the GDN state family only; "
-                    f"this target's state family is {hybrid_family!r}."
-                )
             method = (
                 speculative_config.method if speculative_config is not None else None
             )
-            if method != "ngram":
+            supported = {"gdn": ("ngram",), "qwen4": ("ngram", "mtp")}
+            if hybrid_family is not None and hybrid_family not in supported:
                 raise NotImplementedError(
                     "Speculative decode verification for hybrid models on "
-                    "Metal supports the ngram method only (draft-model, MTP, "
-                    "and block drafts are not validated on hybrid GDN "
-                    "targets yet)."
+                    f"Metal is implemented for the GDN and Qwen4 state families "
+                    f"only; this target's state family is {hybrid_family!r}."
+                )
+            if method not in supported.get(hybrid_family or "gdn", ()):
+                raise NotImplementedError(
+                    "Speculative decode verification for hybrid models on "
+                    "Metal supports ngram (GDN, Qwen4) and MTP (Qwen4) only; "
+                    f"got method {method!r}."
                 )
 
         decode_req_ids = {req_id for req_id, _ in decode_reqs}
@@ -283,6 +293,151 @@ class SpeculativeDecodeController:
             sampled_token_ids.append(output_ids)
 
         return sampled_token_ids
+
+    @staticmethod
+    def needs_sampled_verify(
+        decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
+    ) -> bool:
+        """Whether any drafting request samples rather than takes the argmax."""
+        return not SamplingBatch.params_allow_native_greedy(
+            [state.sampling_params for _, state in decode_reqs]
+        )
+
+    def verify_sampled(
+        self,
+        logits: mx.array,
+        decode_reqs: Sequence[tuple[str, RequestState]],
+        decode_segments: Sequence[PagedDecodeSegment],
+        *,
+        next_native_rng_key: Callable[[], mx.array],
+    ) -> list[list[int]]:
+        """Speculative sampling of drafts that were proposed as point masses.
+
+        Row ``j`` of a request is scored with the distribution the plain
+        sampler would use after the request had output ``drafts[:j]``:
+        penalties count those drafts, then temperature, top-k, top-p and
+        min-p apply (any structured-output mask is already in ``logits``).
+        Draft ``d_j`` is kept with probability ``p_j(d_j)``. The first
+        rejected row draws from ``p_j`` with ``d_j`` removed and renormalized;
+        if every draft is kept, the last row draws from its own ``p``. This is
+        speculative sampling (Leviathan et al., 2023) with a draft
+        distribution concentrated on ``d_j``, so every emitted token follows
+        the target distribution. Greedy rows keep a draft iff it is the
+        argmax.
+        """
+        if len(decode_reqs) != len(decode_segments):
+            raise ValueError("decode_reqs and decode_segments must have equal length")
+        if not decode_segments:
+            return []
+        self._validate_greedy_sampling(decode_reqs)
+
+        rows: list[int] = []
+        params: list[Any] = []
+        prompts: list[Sequence[int]] = []
+        outputs: list[Sequence[int]] = []
+        drafts: list[int] = []
+        keys: list[mx.array | None] = []
+        for (req_id, state), segment in zip(decode_reqs, decode_segments, strict=True):
+            if req_id != segment.req_id:
+                raise ValueError(
+                    "Speculative decode verification received mismatched request "
+                    f"metadata: {req_id!r} != {segment.req_id!r}"
+                )
+            sp = state.sampling_params
+            prompt = state.token_ids[: state.prompt_len]
+            output = list(state.token_ids[state.prompt_len :])
+            for j in range(segment.num_query_tokens):
+                rows.append(segment.start_row + j)
+                params.append(sp)
+                prompts.append(prompt)
+                outputs.append(output + list(segment.draft_token_ids[:j]))
+                drafts.append(
+                    segment.draft_token_ids[j]
+                    if j < len(segment.draft_token_ids)
+                    else -1
+                )
+                keys.append(
+                    None
+                    if sp.seed is None
+                    else native_sampling_key(sp.seed, len(output) + j, domain="spec")
+                )
+
+        num_rows = len(rows)
+        values = SamplingBatch.native_penalized_logits(
+            mx.take(logits[0], mx.array(rows, dtype=mx.int32), axis=0),
+            params,
+            prompts,
+            outputs,
+        )
+        vocab_size = values.shape[1]
+        greedy = [sp.temperature < GREEDY_TEMPERATURE_EPS for sp in params]
+        filtered = SamplingBatch._filter_candidate_logits(
+            values,
+            [
+                0 if g or not 0 < sp.top_k < vocab_size else sp.top_k
+                for sp, g in zip(params, greedy, strict=True)
+            ],
+            [1.0 if g else sp.top_p for sp, g in zip(params, greedy, strict=True)],
+            [0.0 if g else sp.min_p for sp, g in zip(params, greedy, strict=True)],
+            temperatures=[
+                1.0 if g else sp.temperature
+                for sp, g in zip(params, greedy, strict=True)
+            ],
+        )
+        draft_ids = mx.array([max(d, 0) for d in drafts], dtype=mx.int32)[:, None]
+        is_greedy = mx.array(greedy)
+        argmax = mx.argmax(values, axis=-1)
+        probs = mx.softmax(filtered, axis=-1)
+        keep_prob = mx.where(
+            is_greedy,
+            (argmax == draft_ids[:, 0]).astype(mx.float32),
+            mx.take_along_axis(probs, draft_ids, axis=-1)[:, 0],
+        )
+
+        # One key per row: the request's own for seeded rows, else split
+        # from this step's engine key. Each key feeds the acceptance draw and
+        # the residual draw through separate halves.
+        if any(k is None for k in keys):
+            engine = mx.random.split(next_native_rng_key(), num_rows)
+            keys = [engine[i] if k is None else k for i, k in enumerate(keys)]
+        halves = [mx.random.split(k) for k in keys]
+        uniforms = mx.concatenate(
+            [mx.random.uniform(shape=(1,), key=h[0]) for h in halves]
+        )
+        is_draft_row = mx.array([d >= 0 for d in drafts])[:, None]
+        residual = mx.where(
+            is_draft_row & (mx.arange(vocab_size)[None] == draft_ids),
+            -mx.inf,
+            mx.where(is_greedy[:, None], values, filtered),
+        )
+        seeds = mx.stack([h[1] for h in halves]).view(mx.int64).reshape(-1)
+        sampled = get_ops().gumbel_sample(
+            residual,
+            seeds,
+            mx.zeros((num_rows,), dtype=mx.int64),
+            mx.array([0.0 if g else 1.0 for g in greedy], dtype=mx.float32),
+        )
+        mx.eval(keep_prob, uniforms, sampled)
+        keep_list = keep_prob.tolist()
+        uniform_list = uniforms.tolist()
+        sampled_list = sampled.tolist()
+
+        result: list[list[int]] = []
+        row = 0
+        for segment in decode_segments:
+            emitted: list[int] = []
+            for j in range(segment.num_query_tokens):
+                index = row + j
+                if j < len(segment.draft_token_ids) and (
+                    uniform_list[index] < keep_list[index]
+                ):
+                    emitted.append(segment.draft_token_ids[j])
+                    continue
+                emitted.append(int(sampled_list[index]))
+                break
+            result.append(emitted)
+            row += segment.num_query_tokens
+        return result
 
     def build_gemma4_mtp_draft_seeds(
         self,
@@ -420,6 +575,17 @@ class SpeculativeDecodeController:
         self,
         decode_reqs: Sequence[tuple[str, _SpecDecodeRequestStateLike]],
     ) -> None:
+        if self.allow_sampled:
+            for _, request_state in decode_reqs:
+                if not SamplingBatch.row_allows_native_sync(
+                    request_state.sampling_params, request_state.generated_tokens
+                ):
+                    raise NotImplementedError(
+                        "Speculative decode verification on Metal does not "
+                        "support sample logprobs, logit_bias, allowed or bad "
+                        "word lists, or requests before min_tokens."
+                    )
+            return
         for _, request_state in decode_reqs:
             sampling_params = request_state.sampling_params
             unsupported = (

@@ -87,14 +87,7 @@ class MetalLoRARuntime:
                 "LoRA is not supported for STT models; ignoring --enable-lora"
             )
             return
-        if speculative_decode_enabled:
-            raise NotImplementedError(
-                "LoRA combined with speculative decode is not supported on "
-                "Metal yet: speculative decode forwards multiple draft rows "
-                "per decode request, which the current per-request LoRA row "
-                "contract does not model. Disable speculative decode or drop "
-                "--enable-lora."
-            )
+        del speculative_decode_enabled  # verify rows route per request
         self._manager = MetalWorkerLoRAManager(
             model=model,
             lora_config=lora_config,

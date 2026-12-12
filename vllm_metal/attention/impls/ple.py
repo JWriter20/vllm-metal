@@ -9,7 +9,9 @@ EOS context, as mlx-vlm's own cache does.
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import dataclass
 from itertools import pairwise
+from typing import Any
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -18,6 +20,7 @@ from mlx_vlm.models.cache import ArraysCache
 
 from vllm_metal.attention.caches.state_cache import PagedStateCache
 from vllm_metal.attention.context import PagedAttentionContext, get_context
+from vllm_metal.attention.impls.gdn_spec import is_spec_verify_batch
 
 # mlx-vlm keeps the convolution tail and token context in these cache slots.
 _CONV_TAIL_SLOT = 2
@@ -175,6 +178,71 @@ def _accept_preset_embeddings(embedding: nn.Module) -> None:
     )
 
 
+@dataclass(slots=True)
+class _PLEVerifyStash:
+    """One PLE layer's verify-span state, held until acceptance."""
+
+    wrapper: PLEPagedWrapper
+    request_indices: list[int]
+    request_ids: list[str] | None
+    host_contexts: dict[tuple[str, int], Any] | None
+    slots: list[int]
+    spans: list[int]
+    tokens: list[np.ndarray]
+    # Per step row (all requests of the step), as gathered / written.
+    tails_before: mx.array
+    contexts_before: mx.array
+    tails_after: mx.array
+
+
+def apply_ple_spec_acceptance(
+    state_cache: PagedStateCache, committed_rows: list[int]
+) -> None:
+    """Rewind PLE state of requests that rejected part of their verify span.
+
+    The convolution tail after ``j`` span tokens is a window of the tail
+    before the span followed by the span's convolution inputs; for spans no
+    longer than the tail, those inputs are the last rows of the tail after
+    the span. The token context is a window of the token history.
+    """
+    stash = state_cache.ple_verify_stash
+    state_cache.ple_verify_stash = None
+    if not stash:
+        return
+    for layer in stash:
+        wrapper = layer.wrapper
+        cache_idx = wrapper._cache_idx
+        state_len = int(wrapper._inner.short_conv_state_len)
+        context_len = layer.contexts_before.shape[1]
+        tails: list[mx.array] = []
+        contexts: list[np.ndarray] = []
+        slots: list[int] = []
+        for k, row in enumerate(layer.request_indices):
+            kept, span = committed_rows[row], layer.spans[k]
+            if not 1 <= kept <= span:
+                raise ValueError("committed rows must be within the PLE verify span")
+            if kept == span:
+                continue
+            window = mx.concatenate(
+                [layer.tails_before[row], layer.tails_after[row, state_len - span :]]
+            )
+            tails.append(window[kept : kept + state_len])
+            history = np.concatenate(
+                [np.array(layer.contexts_before[row], np.int64), layer.tokens[k]]
+            )
+            contexts.append(history[kept : kept + context_len])
+            slots.append(layer.slots[k])
+            if layer.host_contexts is not None and layer.request_ids is not None:
+                layer.host_contexts.pop((layer.request_ids[k], cache_idx), None)
+        if not slots:
+            continue
+        ids = mx.array(slots, dtype=mx.int32)
+        state_cache.write_conv_rows(cache_idx, mx.stack(tails), ids)
+        state_cache.write_recurrent_rows(
+            cache_idx, mx.array(np.stack(contexts)).astype(mx.float32), ids
+        )
+
+
 class PLEPagedWrapper(nn.Module):
     """Run mlx-vlm's PLE layer once per packed request, or once per decode step."""
 
@@ -221,6 +289,7 @@ class PLEPagedWrapper(nn.Module):
         ids = mx.array(slots, dtype=mx.int32)
         tails = state_cache.gather_conv_rows(cache_idx, ids).astype(hidden_states.dtype)
         contexts = state_cache.gather_recurrent_rows(cache_idx, ids).astype(mx.int64)
+        gathered = (tails, contexts)
 
         host = self._host
         embeddings = None
@@ -262,13 +331,59 @@ class PLEPagedWrapper(nn.Module):
             tails = mx.concatenate([run[1] for run in runs], axis=0)
             new_contexts = mx.concatenate([run[2] for run in runs], axis=0)
 
-        state_cache.write_conv_rows(cache_idx, tails, ids)
         if embeddings is not None:
             new_contexts = contexts
+        if is_spec_verify_batch(ctx.num_decode_requests, boundaries):
+            self._stash_verify(ctx, slots, input_ids, gathered, tails)
+        state_cache.write_conv_rows(cache_idx, tails, ids)
         state_cache.write_recurrent_rows(
             cache_idx, new_contexts.astype(mx.float32), ids
         )
         return outputs
+
+    def _stash_verify(
+        self,
+        ctx: PagedAttentionContext,
+        slots: list[int],
+        input_ids: mx.array,
+        gathered: tuple[mx.array, mx.array],
+        tails: mx.array,
+    ) -> None:
+        """Keep what a partial accept needs to rewind this layer's state."""
+        boundaries = ctx.cu_seqlens
+        rows = [
+            i
+            for i in range(ctx.num_decode_requests)
+            if boundaries[i + 1] - boundaries[i] > 1
+        ]
+        state_len = int(self._inner.short_conv_state_len)
+        spans = [boundaries[i + 1] - boundaries[i] for i in rows]
+        if max(spans) > state_len:
+            raise NotImplementedError(
+                f"PLE verify spans are limited to {state_len} tokens; got {max(spans)}"
+            )
+        tokens = np.array(input_ids, dtype=np.int64).reshape(-1)
+        stash = self._state_cache.ple_verify_stash
+        if stash is None:
+            stash = self._state_cache.ple_verify_stash = []
+        stash.append(
+            _PLEVerifyStash(
+                wrapper=self,
+                request_indices=rows,
+                request_ids=(
+                    None
+                    if ctx.request_ids is None
+                    else [ctx.request_ids[i] for i in rows]
+                ),
+                host_contexts=ctx.ple_host_contexts,
+                slots=[slots[i] for i in rows],
+                spans=spans,
+                tokens=[tokens[boundaries[i] : boundaries[i + 1]] for i in rows],
+                tails_before=gathered[0],
+                contexts_before=gathered[1],
+                tails_after=tails,
+            )
+        )
 
     def _host_lookup(
         self, ctx: PagedAttentionContext, input_ids: mx.array, contexts: mx.array

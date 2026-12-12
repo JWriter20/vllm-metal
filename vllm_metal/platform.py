@@ -67,6 +67,20 @@ def _pick_mb_buffer_default(
     return None
 
 
+def _hybrid_speculation_supported(method: str | None, family: str) -> bool:
+    """Speculative methods whose verify spans every state kind can roll back.
+
+    GDN state is staged per verify span (``gdn_spec``); Qwen4 adds the PLE
+    convolution tail and token context (``ple``), and its QSA index keys sit
+    at token positions in the KV pages, rewritten when the position is.
+    """
+    if family == "gdn":
+        return method == "ngram"
+    if family == "qwen4":
+        return method in ("ngram", "mtp")
+    return False
+
+
 def _apply_vision_sidecar_scheduler_policy(vllm_config: Any, model_config: Any) -> None:
     """Gemma 4 sidecar: keep an image block inside one prefill step."""
     from vllm_metal.multimodal.gemma4.geometry import effective_image_soft_tokens
@@ -833,7 +847,7 @@ class MetalPlatform(Platform):
                 )
             if vllm_config.speculative_config is not None:
                 spec_method = vllm_config.speculative_config.method
-                if spec_method != "ngram" or state_family.label != "gdn":
+                if not _hybrid_speculation_supported(spec_method, state_family.label):
                     # The verify-span staging and acceptance rollback live in
                     # the GDN state wrapper only; other hybrid state families
                     # (mamba2, KDA, shortconv) would silently corrupt their
@@ -844,7 +858,8 @@ class MetalPlatform(Platform):
                     raise NotImplementedError(
                         "Speculative decoding on hybrid models on Metal is "
                         "implemented for the ngram method on GDN-family "
-                        "targets only; this configuration pairs method "
+                        "targets and for ngram or MTP on Qwen4 targets only; "
+                        "this configuration pairs method "
                         f"{spec_method!r} with the {state_family.label!r} "
                         "state family."
                     )
