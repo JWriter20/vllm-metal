@@ -45,7 +45,8 @@ upstream yet, built from source into a pinned environment.
      head drafts, greedy and sampled rows are verified (rejection sampling
      with penalties, structured output, LoRA and thinking budgets), and
      drafting is skipped in steps with more than `VLLM_METAL_MTP_MAX_BATCH`
-     requests (default 2) (`perf/qwen4-mtp`, off `fleet/main`);
+     requests (default 2); the head's decoder layer runs on the fast decode
+     blocks (`perf/qwen4-mtp`, off `fleet/main`);
   14. this directory, the version suffix and one changed default:
      `VLLM_METAL_REQUIRE_KV_BUDGET` is on, so a server refuses to start
      without `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
