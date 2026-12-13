@@ -177,6 +177,8 @@ class SDPAPagedAttentionWrapper(nn.Module):
             return self._call_llama4_scaled(x, mask, cache, position_ids)
 
         position_embeddings = kwargs.pop("position_embeddings", None)
+        # Q/K/V a caller prepared already (Qwen4 fast decode).
+        prepared = kwargs.pop("prepared", None)
         if _is_rope_embedding_pair(position_ids):
             # Some attention contracts pass precomputed ``(cos, sin)`` RoPE
             # embeddings positionally as the fourth argument. Preserve that
@@ -219,6 +221,7 @@ class SDPAPagedAttentionWrapper(nn.Module):
             position_embeddings=position_embeddings,
             attention_contract=self._mk_attention_contract,
             qsa=self._mk_qsa,
+            prepared=prepared,
         )
 
         # YOCO models (Gemma4) expect (output, shared_kv, offset) return.

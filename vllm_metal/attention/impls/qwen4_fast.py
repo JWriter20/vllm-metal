@@ -62,6 +62,10 @@ _MOE_FUSED_MAX_ROWS = 64
 # Qwen4-35B-A3B, 1 row: 8.9 ms per step at once, 7.2 ms every 2 layers).
 _SUBMIT_EVERY = 2
 
+# Full-attention layers prepare Q, K, V, the output gate and the indexer key
+# in one merged matmul and one kernel (tests switch it off to compare).
+_fuse_attention = True
+
 
 def _kernel(name: str, inputs: list[str], outputs: list[str], source: str) -> Any:
     kernel = _kernels.get(name)
@@ -1629,6 +1633,270 @@ def apply_fast_verify_acceptance(state_cache: Any, committed_rows: list[int]) ->
         state_cache.set_pending_recurrent_state(cache_idx, slot_ids, merged)
 
 
+# Q/K/V preparation of a full-attention decode row, one SIMD group per head:
+# the per-head RMS norm (weights centered at zero) of the query and key heads,
+# then partial RoPE (half-split pairs over the first ROT channels, frequency
+# axis chosen per pair as M-RoPE interleaves them), the value heads and the
+# QSA indexer key copied out, and the output gate through its sigmoid. Reads
+# the rows of the merged Q/K/V/indexer projection; rounds where the reference
+# rounds (normed values to T before the rotation).
+_ATTN_PREP = """
+    uint t = thread_position_in_grid.x;
+    uint slot = thread_position_in_grid.y;
+    uint r = thread_position_in_grid.z;
+    const device T* p = proj + size_t(r) * P;
+    if (slot < HQ + HK) {
+        bool isq = slot < HQ;
+        uint h = isq ? slot : slot - HQ;
+        const device T* src = isq ? p + h * 2 * D : p + KOFF + h * D;
+        float v[D / 32];
+        float ss = 0.0f;
+        for (uint j = 0; j < D / 32; j++) {
+            v[j] = float(src[t + 32 * j]);
+            ss += v[j] * v[j];
+        }
+        ss = simd_sum(ss);
+        float scale = metal::precise::rsqrt(ss / float(D) + EPS);
+        float n[D / 32];
+        for (uint j = 0; j < D / 32; j++) {
+            float w = isq ? float(qw[t + 32 * j]) : float(kw[t + 32 * j]);
+            n[j] = float(T((v[j] * scale) * (1.0f + w)));
+        }
+        // Pair (f, f + HALF) of the first ROT channels rotates by frequency f.
+        uint f = t % HALF;
+        int axis = int(sel[f]);
+        float pos = float(positions[axis * R + r]);
+        float angle = pos * float(inv_freq[f]);
+        float c = metal::cos(angle);
+        float s = metal::sin(angle);
+        if (HALF == 32) {
+            float a0 = n[0];
+            float a1 = n[1];
+            n[0] = float(T(a0 * c - a1 * s));
+            n[1] = float(T(a1 * c + a0 * s));
+        } else {
+            float a = n[0];
+            float b = simd_shuffle_xor(a, ushort(HALF));
+            if (t < HALF) {
+                n[0] = float(T(a * c - b * s));
+            } else if (t < 2 * HALF) {
+                n[0] = float(T(a * c + b * s));
+            }
+        }
+        device T* dst = isq ? q_out + (size_t(r) * HQ + h) * D : k_out + (size_t(r) * HK + h) * D;
+        for (uint j = 0; j < D / 32; j++) dst[t + 32 * j] = T(n[j]);
+        if (isq) {
+            const device T* g = src + D;
+            device T* go = gate + (size_t(r) * HQ + h) * D;
+            for (uint j = 0; j < D / 32; j++) {
+                go[t + 32 * j] = T(q4_sig(float(g[t + 32 * j])));
+            }
+        }
+    } else if (slot < HQ + HK + HV) {
+        uint h = slot - HQ - HK;
+        const device T* src = p + VOFF + h * D;
+        device T* dst = v_out + (size_t(r) * HV + h) * D;
+        for (uint j = 0; j < D / 32; j++) dst[t + 32 * j] = src[t + 32 * j];
+    } else {
+        const device T* src = p + IOFF;
+        for (uint j = 0; j < IK / 32; j++) index_key[size_t(r) * IK + t + 32 * j] = src[t + 32 * j];
+    }
+"""
+
+
+class _Attention:
+    """Q, K, V and the QSA indexer projection of a full-attention layer as
+    one quantized matmul, and their norms, RoPE and output gate in one
+    kernel; the paged attention path takes the prepared rows
+    (``sdpa.PreparedQKV``).
+    """
+
+    def __init__(self, wrapper: Any) -> None:
+        inner = wrapper._inner
+        self.wrapper, self.inner = wrapper, inner
+        self.merged = _MergedLinear(*self.linears(inner))
+        indexer = inner.indexer
+        rotary = inner.rotary_emb
+        self.heads = inner.num_attention_heads
+        self.kv_heads = inner.num_key_value_heads
+        self.head_dim = inner.head_dim
+        self.index_heads = indexer.n_heads
+        self.index_dim = indexer.head_dim
+        bounds = self.merged.bounds
+        consts = (
+            f"const uint P = {bounds[-1]}; const uint D = {self.head_dim}; "
+            f"const uint HQ = {self.heads}; const uint HK = {self.kv_heads}; "
+            f"const uint HV = {self.kv_heads}; const uint KOFF = {bounds[1]}; "
+            f"const uint VOFF = {bounds[2]}; "
+            f"const uint IOFF = {bounds[3] + self.index_heads * self.index_dim}; "
+            f"const uint IK = {self.index_dim}; "
+            f"const uint HALF = {rotary.dim // 2}; "
+            f"const float EPS = {float(inner.q_norm.eps)!r}f;"
+        )
+        tag = "_".join(
+            str(v)
+            for v in (
+                bounds[-1],
+                self.head_dim,
+                self.heads,
+                self.kv_heads,
+                bounds[1],
+                bounds[2],
+                bounds[3],
+                self.index_dim,
+                rotary.dim,
+            )
+        )
+        self.consts = consts
+        self.tag = tag
+        self.inv_freq = rotary.inv_freq
+        self.selector = rotary.position_selector.astype(mx.int32)
+        mx.eval(self.selector)
+
+    @staticmethod
+    def linears(inner: Any) -> tuple[Any, ...]:
+        return (
+            inner.q_proj,
+            inner.k_proj,
+            inner.v_proj,
+            inner.indexer.index_qk_proj,
+        )
+
+    @classmethod
+    def build(cls, layer: Any) -> _Attention | None:
+        if layer.is_linear:
+            return None
+        from vllm_metal.attention.impls.sdpa_wrapper import (
+            SDPAPagedAttentionWrapper,
+        )
+
+        wrapper = layer.self_attn
+        if not isinstance(wrapper, SDPAPagedAttentionWrapper):
+            return None
+        inner = wrapper._inner
+        if (
+            "indexer" not in inner
+            or not _mergeable(*cls.linears(inner))
+            or type(inner.q_norm).__name__ != "Qwen4ExpRMSNorm"
+            or type(inner.k_norm).__name__ != "Qwen4ExpRMSNorm"
+            or inner.q_norm.group_size is not None
+            or inner.k_norm.group_size is not None
+            or inner.q_norm.eps != inner.k_norm.eps
+        ):
+            return None
+        rotary = getattr(inner, "rotary_emb", None)
+        if (
+            rotary is None
+            or getattr(rotary, "pairing", None) != "half_split"
+            or getattr(rotary, "position_selector", None) is None
+            or rotary.attention_scaling != 1.0
+            or not getattr(rotary, "fused_apply", False)
+            or rotary.dim // 2 not in (2, 4, 8, 16, 32)
+            or rotary.inv_freq.shape != (rotary.dim // 2,)
+            or rotary.position_selector.shape != (rotary.dim // 2,)
+        ):
+            return None
+        heads, kv_heads, dim = (
+            inner.num_attention_heads,
+            inner.num_key_value_heads,
+            inner.head_dim,
+        )
+        bounds = [0]
+        for linear in cls.linears(inner):
+            bounds.append(bounds[-1] + _base(linear).scales.shape[0])
+        indexer = inner.indexer
+        if (
+            dim % 32
+            or dim < rotary.dim
+            or indexer.head_dim % 32
+            or indexer.kv_heads != 1
+            or bounds[1] != 2 * heads * dim
+            or bounds[2] - bounds[1] != kv_heads * dim
+            or bounds[3] - bounds[2] != kv_heads * dim
+            or bounds[4] - bounds[3]
+            != (indexer.n_heads + indexer.kv_heads) * indexer.head_dim
+        ):
+            return None
+        return cls(wrapper)
+
+    def usable(self, dtype: mx.Dtype) -> bool:
+        """Whether this step's rows can take the prepared path."""
+        from vllm_metal.attention.context import get_context
+
+        ctx = get_context()
+        kv_cache = self.wrapper._mk_kv_cache
+        return (
+            ctx is not None
+            and ctx.segment_bidi_ranges is None
+            and not kv_cache.turboquant
+            and kv_cache.dtype == dtype
+            and self.wrapper._mk_llama4_scaling is None
+            and not self.wrapper._mk_looped
+            and kv_cache.head_dim_per_layer[self.wrapper._mk_cache_idx] == self.head_dim
+        )
+
+    def __call__(self, x: mx.array) -> Any:
+        """``sdpa.PreparedQKV`` for the rows of ``x``, ``(1, rows, D)``."""
+        from vllm_metal.attention.context import get_context
+        from vllm_metal.attention.impls.sdpa import PreparedQKV
+        from vllm_metal.attention.impls.varlen_rope_compat import (
+            _packed_mrope_positions,
+        )
+
+        linears = self.linears(self.inner)
+        if self.merged.stale(*linears):
+            self.__init__(self.wrapper)
+        projected = self.merged(x)
+        if _lora_parts(linears):
+            projected = _with_lora(self.merged.lora, x, projected)
+        rows = x.shape[1]
+        ctx = get_context()
+        cache = ctx.kernel_metadata_cache
+        positions = cache.get("q4_rope_positions")
+        if positions is None:
+            positions = (
+                _packed_mrope_positions(
+                    ctx.cu_seqlens, ctx.offsets or None, ctx.segment_positions
+                )
+                .reshape(3, rows)
+                .astype(mx.int32)
+            )
+            cache["q4_rope_positions"] = positions
+        dtype = x.dtype
+        kernel = _kernel(
+            f"q4_attn_prep_{self.tag}_{rows}",
+            ["proj", "qw", "kw", "positions", "inv_freq", "sel"],
+            ["q_out", "k_out", "v_out", "gate", "index_key"],
+            self.consts + f"const uint R = {rows};" + _ATTN_PREP,
+        )
+        d = self.head_dim
+        q, k, v, gate, index_key = kernel(
+            inputs=[
+                projected,
+                self.inner.q_norm.weight,
+                self.inner.k_norm.weight,
+                positions,
+                self.inv_freq,
+                self.selector,
+            ],
+            template=[("T", dtype)],
+            grid=(32, self.heads + 2 * self.kv_heads + 1, rows),
+            threadgroup=(32, 1, 1),
+            output_shapes=[
+                (rows, self.heads, d),
+                (rows, self.kv_heads, d),
+                (rows, self.kv_heads, d),
+                (rows, self.heads * d),
+                (rows, 1, self.index_dim),
+            ],
+            output_dtypes=[dtype] * 5,
+        )
+        bounds = self.merged.bounds
+        return PreparedQKV(
+            q, k, v, gate, projected[0, :, bounds[3] : bounds[4]], index_key
+        )
+
+
 class _LayerPlan:
     """Fast-path state of one decoder layer, built at its first decode step."""
 
@@ -1638,6 +1906,7 @@ class _LayerPlan:
         self.mlp_residual = _Residual(mlp_hc, eps)
         self.inject = _Inject(attn_hc.hc_count, attn_hc.hidden_size)
         self.moe = _MoE(layer.mlp, attn_hc.hc_count)
+        self.attention = _Attention.build(layer) if _fuse_attention else None
 
     @staticmethod
     def supported(layer: Any) -> bool:
@@ -1769,9 +2038,16 @@ def fast_layer_call(
     if layer.is_linear:
         branch = unpacked(layer.linear_attn(packed(mixed), mask=mask, cache=cache))
     else:
+        extra = {}
+        if plan.attention is not None and plan.attention.usable(mixed.dtype):
+            extra["prepared"] = plan.attention(mixed.reshape(1, -1, mixed.shape[-1]))
         branch = unpacked(
             layer.self_attn(
-                packed(mixed), mask=mask, cache=cache, position_ids=position_ids
+                packed(mixed),
+                mask=mask,
+                cache=cache,
+                position_ids=position_ids,
+                **extra,
             )
         )
     mixed, inj, hidden_states = plan.mlp_residual(hidden_states, (branch, inj))

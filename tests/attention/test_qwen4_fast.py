@@ -531,6 +531,8 @@ def _decode_logits(
                 if decoder_layer.is_linear:
                     gdn = decoder_layer.linear_attn.__dict__["_q4_fast_gdn"]
                     assert isinstance(gdn, qwen4_fast._GDNPlan)
+                else:
+                    assert (plan.attention is not None) == qwen4_fast._fuse_attention
         return actual
     finally:
         qwen4_fast.set_enabled(False)
@@ -554,6 +556,21 @@ def test_paged_decode_steps_match_the_reference_path() -> None:
     for want_logits, got_logits in zip(want[:5], got[:5], strict=True):
         np.testing.assert_array_equal(got_logits, want_logits)
     assert any(not np.array_equal(w, g) for w, g in zip(want[5:], got[5:], strict=True))
+
+
+def test_fused_attention_matches_the_paged_attention_path(monkeypatch) -> None:
+    """The full-attention layer's merged projection and its norm/RoPE/gate
+    kernel give the logits of the paged SDPA path within a few bfloat16 steps,
+    on dense and sparse (past the indexer budget) decode rows alike."""
+    monkeypatch.setattr(qwen4_fast, "_fuse_attention", False)
+    want = _decode_logits(fast=True)
+    monkeypatch.setattr(qwen4_fast, "_fuse_attention", True)
+    got = _decode_logits(fast=True)
+    for want_logits, got_logits in zip(want, got, strict=True):
+        scale = float(np.abs(want_logits).max())
+        np.testing.assert_allclose(got_logits, want_logits, rtol=0, atol=0.02 * scale)
+    for want_logits, got_logits in zip(want[:5], got[:5], strict=True):
+        np.testing.assert_array_equal(got_logits, want_logits)
 
 
 def test_gdn_decode_adds_each_rows_adapter() -> None:

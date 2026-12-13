@@ -34,7 +34,7 @@ import functools
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -271,6 +271,24 @@ def _norm_then_scale_queries(
 
 
 # === Q/K/V preparation (YOCO, K-eq-V, v_norm variants) ===
+
+
+class PreparedQKV(NamedTuple):
+    """Q/K/V a caller prepared for ``sdpa_forward`` (Qwen4 fast decode).
+
+    ``queries``, ``keys`` and ``values`` are ``(rows, heads, head_dim)`` in
+    the cache dtype, normed and rotated; ``gate`` is the output gate already
+    through its sigmoid, ``(rows, heads * head_dim)``. For a QSA layer,
+    ``index_projection`` is the indexer projection of the rows and
+    ``index_keys`` its raw key part in the cache dtype, ``(rows, 1, dim)``.
+    """
+
+    queries: mx.array
+    keys: mx.array
+    values: mx.array
+    gate: mx.array
+    index_projection: mx.array | None = None
+    index_keys: mx.array | None = None
 
 
 def prepare_sdpa_qkv(
@@ -679,6 +697,7 @@ def sdpa_forward(
     attention_contract: AttentionContract = DEFAULT_ATTENTION_CONTRACT,
     llama4_scaling: tuple[float, int] | None = None,
     qsa: QSALayer | None = None,
+    prepared: PreparedQKV | None = None,
 ) -> tuple[mx.array, tuple[mx.array, mx.array]]:
     """Full SDPA forward pass: project → norm/RoPE → Metal kernel.
 
@@ -691,6 +710,10 @@ def sdpa_forward(
 
     ``qsa`` holds the indexer keys of a Qwen Sparse Attention layer; rows
     whose context exceeds the indexer budget attend only its selected blocks.
+
+    ``prepared`` replaces the projections, norms, RoPE and output-gate
+    activation with the caller's (see :class:`PreparedQKV`); the cache writes
+    and the attention itself are unchanged.
 
     Returns:
         Tuple of (output, kv_pair) where kv_pair is (keys, values)
@@ -733,17 +756,27 @@ def sdpa_forward(
     # module's parameter tree, since this is the per-layer hot path.
     sinks = _float32_sinks(inner, attention_contract.sinks_attr)
 
-    queries, keys, values, gate, kv_for_sharing = prepare_sdpa_qkv(
-        inner,
-        x,
-        ctx,
-        n_heads,
-        n_kv_heads,
-        shared_kv,
-        read_existing_kv=read_existing_kv,
-        position_embeddings=position_embeddings,
-        attention_contract=attention_contract,
-    )
+    if prepared is None:
+        queries, keys, values, gate, kv_for_sharing = prepare_sdpa_qkv(
+            inner,
+            x,
+            ctx,
+            n_heads,
+            n_kv_heads,
+            shared_kv,
+            read_existing_kv=read_existing_kv,
+            position_embeddings=position_embeddings,
+            attention_contract=attention_contract,
+        )
+    else:
+        # ``(1, heads, rows, head_dim)`` views; the transposes below give the
+        # prepared row-major arrays back without a copy.
+        queries, keys, values = (
+            a.transpose(1, 0, 2)[None]
+            for a in (prepared.queries, prepared.keys, prepared.values)
+        )
+        gate = None
+        kv_for_sharing = (keys, values)
     if attn_scale is None:
         if not attention_contract.derive_scale_from_query:
             raise AttributeError(
@@ -897,6 +930,10 @@ def sdpa_forward(
                 raw_block_tables=raw_block_tables,
                 slot_mapping=slot_mapping,
                 cache_block_size=cache_block_size,
+                index_projection=None
+                if prepared is None
+                else prepared.index_projection,
+                index_keys=None if prepared is None else prepared.index_keys,
             )
 
     # --- Attention: paged attention primitive (read-only) ---
@@ -1247,6 +1284,8 @@ def sdpa_forward(
             out = (out * mx.sigmoid(gate)[..., None]).flatten(-2)
         else:
             out = out * mx.sigmoid(gate)
+    if prepared is not None:
+        out = out * prepared.gate
     out = apply_g_proj_gate(inner, out, x, n_heads, actual_head_dim)
     return _output_projection(inner)(out), kv_for_sharing
 

@@ -673,11 +673,15 @@ class QSALayer:
         raw_block_tables: list[list[int]],
         slot_mapping: mx.array,
         cache_block_size: int,
+        index_projection: mx.array | None = None,
+        index_keys: mx.array | None = None,
     ) -> mx.array:
         """Store this step's indexer keys beside the values just written.
 
         Returns the indexer projection, which :meth:`forward` reuses for the
-        queries.
+        queries. ``index_projection`` is that projection of ``x[0]`` when the
+        caller has already computed it (the Qwen4 decode fast path merges it
+        with Q/K/V), and ``index_keys`` its raw key part in the cache dtype.
         """
         indexer = inner.indexer
         ratio = indexer.compress_ratio
@@ -698,10 +702,16 @@ class QSALayer:
         if raw_caches is None:
             raise RuntimeError("QSA layer bound to a KV cache without indexer keys")
         num_rows = x.shape[1]
-        qk = indexer.index_qk_proj(x[0]).reshape(
+        if index_projection is None:
+            index_projection = indexer.index_qk_proj(x[0])
+        qk = index_projection.reshape(
             num_rows, indexer.n_heads + indexer.kv_heads, indexer.head_dim
         )
-        raw = mx.contiguous(qk[:, indexer.n_heads :].astype(kv_cache.dtype))
+        raw = (
+            mx.contiguous(qk[:, indexer.n_heads :].astype(kv_cache.dtype))
+            if index_keys is None
+            else index_keys
+        )
         # A step without sparse rows stores no block key: the slot is only read
         # for blocks a sparse step completed, so it takes the raw key again.
         block_rows = raw
