@@ -130,6 +130,7 @@ if TYPE_CHECKING:
     VLLM_METAL_DECODE_FIRST_INTERVAL: int = 1
     VLLM_METAL_PREFIX_INTERIOR_KEYS: bool = True
     VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS: int = 128
+    VLLM_METAL_PREFIX_INTERIOR_REQUESTS: str = "base"
     VLLM_METAL_MLA_KERNEL: bool = False
     VLLM_METAL_DISABLE_NAX: bool = False
     VLLM_METAL_NAX_GQA_PREFILL: bool = True
@@ -237,6 +238,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Only when it reaches at least this many tokens into that block.
     "VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS": _int(
         "VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS", 128, minimum=0
+    ),
+    # Which requests: "base" leaves LoRA requests on vLLM's block-end lookup,
+    # "all" includes them.
+    "VLLM_METAL_PREFIX_INTERIOR_REQUESTS": _choice(
+        "VLLM_METAL_PREFIX_INTERIOR_REQUESTS", "base", ("base", "all")
     ),
     # Experimental MLA Metal decode kernel (RFC #360). Off by default —
     # the MLA wrapper uses the MLX SDPA per-request slow path unless

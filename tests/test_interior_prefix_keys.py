@@ -11,6 +11,7 @@ import json
 import pytest
 import torch
 from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.lora.request import LoRARequest
 from vllm.sampling_params import SamplingParams
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_manager import KVCacheManager
@@ -98,7 +99,7 @@ class _Server:
         self._hasher = get_request_block_hasher(UNIT, sha256)
         self._num_requests = 0
 
-    def add(self, tokens, max_tokens=3):
+    def add(self, tokens, max_tokens=3, adapter=None):
         self._num_requests += 1
         request = Request(
             request_id=f"r{self._num_requests}",
@@ -106,6 +107,7 @@ class _Server:
             sampling_params=SamplingParams(ignore_eos=True, max_tokens=max_tokens),
             pooling_params=None,
             block_hasher=self._hasher,
+            lora_request=LoRARequest(adapter, 1, f"/{adapter}") if adapter else None,
         )
         self.scheduler.add_request(request)
         return request
@@ -205,6 +207,77 @@ def test_third_request_resumes_at_the_end_of_the_shared_prefix(
     # The second request ends a chunk there, which saves the state.
     assert boundary in results[1][1]
     assert [reused for reused, _ in results[2:]] == [boundary] * 2
+
+
+# (adapter, shared tokens, prompt tokens), every prompt with its own ending.
+_MIXED_TRAFFIC = [
+    (adapter, shared, shared + extra)
+    for extra in (250, 300, 150, 900, 1000, 700)
+    for adapter, shared in (
+        (None, 2150),
+        ("writer", 2150),  # the same opening as the base requests
+        ("classification", 700),
+        (None, 700),
+    )
+]
+
+
+def _adapter_trace(srv, at_once):
+    """Keys, reuse and prefill chunks of every adapter request."""
+    traffic = [
+        (adapter, _prompt(shared, total, seed))
+        for seed, (adapter, shared, total) in enumerate(_MIXED_TRAFFIC, 1)
+    ]
+    trace = []
+    for i in range(0, len(traffic), at_once):
+        group = [
+            (a, srv.add(t, adapter=a, max_tokens=40))
+            for a, t in traffic[i : i + at_once]
+        ]
+        spans = {request.request_id: [] for _, request in group}
+        while not all(request.is_finished() for _, request in group):
+            for rid, span in srv.step().items():
+                spans[rid].append(span)
+        srv.step()  # registers what the last step wrote
+        trace += [
+            (spans[r.request_id], srv.cached(r, ATTENTION), srv.cached(r, STATE))
+            for a, r in group
+            if a
+        ]
+    return trace
+
+
+@pytest.mark.parametrize("num_spec", [0, 3])
+@pytest.mark.parametrize("at_once", [1, 4])
+def test_lora_requests_are_cached_as_with_the_keys_off(
+    server, monkeypatch, at_once, num_spec
+) -> None:
+    def trace():
+        # Room for every block: the pool is the one thing the two share.
+        return _adapter_trace(server(num_blocks=2000, num_spec=num_spec), at_once)
+
+    base_only = trace()
+    monkeypatch.setenv("VLLM_METAL_PREFIX_INTERIOR_REQUESTS", "all")
+    everything = trace()
+    monkeypatch.setenv("VLLM_METAL_PREFIX_INTERIOR_KEYS", "0")
+    off = trace()
+
+    assert len(off) == len(_MIXED_TRAFFIC) // 2
+    assert any(spans[0][0] for spans, _, _ in off)  # they do reuse prefixes
+    assert base_only == off
+    assert everything != off  # so the comparison can tell them apart
+
+
+def test_base_requests_resume_inside_a_block_among_lora_requests(server) -> None:
+    srv = server()
+    reused = {None: [], "writer": []}
+    for seed, n in enumerate([2400, 2450, 2300, 2500], 1):
+        for adapter in reused:
+            request = srv.add(_prompt(2150, n, seed), adapter=adapter)
+            reused[adapter].append(srv.step()[request.request_id][0])
+            while not request.is_finished():
+                srv.step()
+    assert reused == {None: [0, 1728, 2144, 2144], "writer": [0, 1728, 1728, 1728]}
 
 
 def test_opt_outs_keep_block_end_lookup(server, monkeypatch) -> None:

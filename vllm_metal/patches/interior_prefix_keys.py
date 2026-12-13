@@ -16,7 +16,8 @@ saves the state at its end, and the third resumes there.
 
 Saving that state costs the second request one more prefill chunk, so a prefix
 that reaches less than ``VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS`` into its last
-block, such as the first tokens of a chat template, stays unseen.
+block, such as the first tokens of a chat template, stays unseen. LoRA requests
+are left alone unless ``VLLM_METAL_PREFIX_INTERIOR_REQUESTS=all``.
 """
 
 from __future__ import annotations
@@ -53,6 +54,7 @@ class InteriorKeyedAttentionManager(FullAttentionManager):
     # keyed. A prompt's tail block is keyed again once it fills up.
     _interior_next: dict[str, tuple[int, int]]
     _interior_min_tokens: int
+    _interior_base_only: bool
     _interior_pending: list[_PendingKeys]
 
     def cache_blocks(
@@ -66,6 +68,8 @@ class InteriorKeyedAttentionManager(FullAttentionManager):
         super().cache_blocks(
             request, num_tokens, retention_interval, replay_boundaries=replay_boundaries
         )
+        if self._interior_base_only and request.lora_request is not None:
+            return
         blocks = self.req_to_blocks.get(request.request_id, ())
         idx, keyed_to = self._interior_next.get(request.request_id, (0, 0))
         while idx < len(blocks):
@@ -155,6 +159,9 @@ def _key_interior_boundaries(kv_cache_manager: KVCacheManager) -> None:
             manager._interior_next = {}
             manager._interior_pending = []
             manager._interior_min_tokens = envs.VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS
+            manager._interior_base_only = (
+                envs.VLLM_METAL_PREFIX_INTERIOR_REQUESTS == "base"
+            )
 
 
 def register() -> None:
