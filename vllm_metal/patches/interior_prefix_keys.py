@@ -13,6 +13,10 @@ goes unseen, and no later request reuses more than that either.
 Attention KV is valid at every token, so this keys each cached attention block
 at all of its boundaries. The second request then sees the shared prefix and
 saves the state at its end, and the third resumes there.
+
+Saving that state costs the second request one more prefill chunk, so a prefix
+that reaches less than ``VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS`` into its last
+block, such as the first tokens of a chat template, stays unseen.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ class InteriorKeyedAttentionManager(FullAttentionManager):
     # Per request, the first block that may still need keys and the length last
     # keyed. A prompt's tail block is keyed again once it fills up.
     _interior_next: dict[str, tuple[int, int]]
+    _interior_min_tokens: int
     _interior_pending: list[_PendingKeys]
 
     def cache_blocks(
@@ -80,18 +85,32 @@ class InteriorKeyedAttentionManager(FullAttentionManager):
         self, request: Request, block: KVCacheBlock, idx: int, num_keyed: int
     ) -> None:
         unit = self.block_pool.hash_block_size
-        first = idx * self.block_size // unit
-        last = num_keyed // unit - 1
-        known = self.block_pool.cached_block_hashes_by_block.get(block.block_id, ())
-        if len(known) >= last - first:
-            return  # A block this request hit, keyed by the one that wrote it.
-        assert block.block_hash is not None
-        keys = [
-            make_block_hash_with_group_id(
+        # Key i stands for the first (i + 1) * unit tokens.
+        start = idx * self.block_size + max(self._interior_min_tokens, unit)
+        first, last = -(-start // unit) - 1, num_keyed // unit - 1
+        if first >= last:
+            return
+
+        def key_at(i: int) -> BlockHashWithGroupId:
+            return make_block_hash_with_group_id(
                 request.block_hashes[i], self.kv_cache_group_id
             )
-            for i in range(first, last)
-        ]
+
+        def held_elsewhere(key: BlockHashWithGroupId) -> bool:
+            holder = self.block_pool.cached_block_hash_to_block.get_one_block(key)
+            return holder is not None and holder.block_id != block.block_id
+
+        # A reused prefix is keyed already, by the block it was copied from.
+        stop_at_reused = held_elsewhere(key_at(first))
+        keys: list[BlockHashWithGroupId] = []
+        for i in reversed(range(first, last)):
+            key = key_at(i)
+            if stop_at_reused and held_elsewhere(key):
+                break
+            keys.append(key)
+        if not keys:
+            return
+        assert block.block_hash is not None
         self._interior_pending.append(_PendingKeys(block, block.block_hash, keys))
 
     def new_step_starts(self) -> None:
@@ -135,6 +154,7 @@ def _key_interior_boundaries(kv_cache_manager: KVCacheManager) -> None:
             manager.__class__ = InteriorKeyedAttentionManager
             manager._interior_next = {}
             manager._interior_pending = []
+            manager._interior_min_tokens = envs.VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS
 
 
 def register() -> None:

@@ -129,6 +129,7 @@ if TYPE_CHECKING:
     VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS: int = 0
     VLLM_METAL_DECODE_FIRST_INTERVAL: int = 1
     VLLM_METAL_PREFIX_INTERIOR_KEYS: bool = True
+    VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS: int = 128
     VLLM_METAL_MLA_KERNEL: bool = False
     VLLM_METAL_DISABLE_NAX: bool = False
     VLLM_METAL_NAX_GQA_PREFILL: bool = True
@@ -233,6 +234,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With --enable-mamba-shared-prefix-checkpoint, also find a shared prefix
     # that ends inside a cache block. Set to "0" for vLLM's block-end lookup.
     "VLLM_METAL_PREFIX_INTERIOR_KEYS": _bool("VLLM_METAL_PREFIX_INTERIOR_KEYS", True),
+    # Only when it reaches at least this many tokens into that block.
+    "VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS": _int(
+        "VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS", 128, minimum=0
+    ),
     # Experimental MLA Metal decode kernel (RFC #360). Off by default —
     # the MLA wrapper uses the MLX SDPA per-request slow path unless
     # this opt-in is set. Set to "1" to route absorbed-MLA decode

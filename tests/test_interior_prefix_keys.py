@@ -35,6 +35,7 @@ from vllm_metal.patches import interior_prefix_keys
 BLOCK = 864
 UNIT = 16
 NUM_BLOCKS = 200
+MIN_TOKENS = 128  # the default of VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS
 ATTENTION, STATE = 0, 1
 
 
@@ -217,6 +218,49 @@ def test_opt_outs_keep_block_end_lookup(server, monkeypatch) -> None:
     assert reused(server()) == [0, 1728, 1728, 1728]
 
 
+@pytest.mark.parametrize(
+    ("shared", "minimum", "found"),
+    [
+        (BLOCK + 112, None, False),
+        (BLOCK + 128, None, True),
+        (BLOCK + 112, "0", True),
+        (48, None, False),
+        (48, "32", True),
+        (700, "704", False),
+    ],
+)
+def test_minimum_length_of_a_prefix_inside_a_block(
+    server, monkeypatch, shared, minimum, found
+) -> None:
+    if minimum is not None:
+        monkeypatch.setenv("VLLM_METAL_PREFIX_INTERIOR_MIN_TOKENS", minimum)
+    srv = server()
+    results = [srv.ask(_prompt(shared, shared + 300 + i, i + 1)) for i in range(3)]
+    boundary = shared // UNIT * UNIT
+
+    # Without a match no request pays for an extra chunk.
+    assert (boundary in results[1][1]) == found
+    assert results[2][0] == (boundary if found else shared // BLOCK * BLOCK)
+
+
+def test_reused_prompts_key_only_their_own_tokens(server) -> None:
+    srv = server()
+    for seed in (1, 2):
+        srv.ask(_prompt(700, 840, seed))
+    request = srv.add(_prompt(700, 840, 3), max_tokens=3)
+    while not request.is_finished():
+        srv.step()
+    srv.step()
+    (block,) = {
+        srv.pool.get_cached_block(h, [ATTENTION])[0].block_id
+        for h in request.block_hashes[700 // UNIT : 840 // UNIT]
+        if srv.pool.get_cached_block(h, [ATTENTION])
+    }
+    assert len(srv.pool.cached_block_hashes_by_block[block]) <= 140 // UNIT
+    # And the shared part stays reachable through the block that has it.
+    assert srv.ask(_prompt(700, 840, 4))[0] == 700 // UNIT * UNIT
+
+
 def test_block_is_not_reachable_inside_in_the_step_that_writes_it(server) -> None:
     """A hit inside a block copies it before the forward that fills it."""
     srv = server()
@@ -224,9 +268,9 @@ def test_block_is_not_reachable_inside_in_the_step_that_writes_it(server) -> Non
     srv.step()  # writes [0, 1728)
     assert srv.cached(request, ATTENTION) == [BLOCK, 2 * BLOCK]
     srv.step()  # the first two blocks are written now
-    assert srv.cached(request, ATTENTION)[: 2 * BLOCK // UNIT] == list(
-        range(UNIT, 2 * BLOCK + 1, UNIT)
-    )
+    assert [n for n in srv.cached(request, ATTENTION) if n <= 2 * BLOCK] == [
+        n for n in range(UNIT, 2 * BLOCK + 1, UNIT) if (n - 1) % BLOCK + 1 >= MIN_TOKENS
+    ]
 
 
 def test_tail_block_keeps_its_keys_when_decode_fills_it(server) -> None:
@@ -235,7 +279,7 @@ def test_tail_block_keeps_its_keys_when_decode_fills_it(server) -> None:
     while not request.is_finished():
         srv.step()
     srv.step()  # registers what the last step wrote
-    assert srv.cached(request, ATTENTION) == list(range(UNIT, BLOCK + 1, UNIT))
+    assert srv.cached(request, ATTENTION) == list(range(MIN_TOKENS, BLOCK + 1, UNIT))
 
 
 def test_eviction_removes_every_key(server) -> None:
