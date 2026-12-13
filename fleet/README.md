@@ -46,7 +46,9 @@ upstream yet, built from source into a pinned environment.
      with penalties, structured output, LoRA and thinking budgets), and
      drafting is skipped in steps with more than `VLLM_METAL_MTP_MAX_BATCH`
      requests (default 2); the head's decoder layer runs on the fast decode
-     blocks (`perf/qwen4-mtp`, off `fleet/main`);
+     blocks; full-attention decode rows prepare Q, K, V and the indexer key
+     in one matmul and one kernel, and repetition, presence and frequency
+     penalties are counted on the device (`perf/qwen4-mtp`, off `fleet/main`);
   14. this directory, the version suffix and one changed default:
      `VLLM_METAL_REQUIRE_KV_BUDGET` is on, so a server refuses to start
      without `--kv-cache-memory-bytes`, `--gpu-memory-utilization` or
