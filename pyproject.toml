@@ -113,6 +113,8 @@ gguf_metal = "vllm_metal.gguf.vllm_integration:register"
 metal_model_metadata = "vllm_metal.compat:register_model_compat"
 # Keeps the target context for a shorter draft model on the MLX runner.
 metal_draft_context_limit = "vllm_metal.patches.draft_context_limit:register"
+# Finds shared prefixes that end inside a hybrid model's cache block.
+metal_interior_prefix_keys = "vllm_metal.patches.interior_prefix_keys:register"
 
 [tool.setuptools]
 include-package-data = false

@@ -73,6 +73,11 @@ the recurrent state where a second request is seen to share a prefix:
 
     --prefix-match-unit 16 --enable-mamba-shared-prefix-checkpoint
 
+vLLM alone notices a shared prefix only up to a block end or the end of an
+earlier prompt. This build also finds one that ends inside a block (the third
+request with the prefix is the first to reuse all of it); set
+`VLLM_METAL_PREFIX_INTERIOR_KEYS=0` to turn that off.
+
 With 800-token classification prompts sharing a 700-token system prompt this
 took one server from 424 to 1,967 requests a minute at 16 concurrent callers.
 Check `vllm:prefix_cache_hits_total` against `vllm:prompt_tokens_total` on
