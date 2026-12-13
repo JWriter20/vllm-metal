@@ -317,72 +317,81 @@ class SamplingBatch:
         .apply_penalties``: the repetition penalty divides positive and
         multiplies negative logits of every token seen in the prompt or the
         output, then the frequency penalty times the output count and the
-        presence penalty are subtracted. Only the seen tokens are touched, so
-        the cost follows the number of distinct seen tokens, not the
-        vocabulary.
+        presence penalty are subtracted. The output counts are formed on the
+        device by a scatter-add, so the host only converts each row's token
+        list once (in C) instead of counting it in Python, which grew with
+        the output length every step. Unseen tokens get ``x - 0.0``, which
+        leaves every value, signed zeros included, unchanged.
         """
         values = logits_2d.astype(mx.float32)
-        vocab_size = logits_2d.shape[1]
-        rows: list[tuple[list[int], list[float], list[float], list[float]]] = []
-        width = 0
-        for sp, prompt_ids, output_ids in zip(
-            sampling_params_list,
-            prompt_token_id_lists,
-            output_token_id_lists,
-            strict=True,
-        ):
-            counts: dict[int, int] = {}
-            if sp.frequency_penalty != 0.0 or sp.presence_penalty != 0.0:
-                for token_id in output_ids:
-                    counts[token_id] = counts.get(token_id, 0) + 1
-            seen: Sequence[int] = ()
-            if sp.repetition_penalty != 1.0:
-                seen = list(dict.fromkeys((*prompt_ids, *output_ids)))
-            token_ids = [
-                t for t in dict.fromkeys((*seen, *counts)) if 0 <= t < vocab_size
-            ]
-            repeated = set(seen)
-            rows.append(
-                (
-                    token_ids,
-                    [
-                        sp.repetition_penalty if t in repeated else 1.0
-                        for t in token_ids
-                    ],
-                    [float(counts.get(t, 0)) for t in token_ids],
-                    [sp.presence_penalty if t in counts else 0.0 for t in token_ids],
-                )
-            )
-            width = max(width, len(token_ids))
-        if width == 0:
+        num_rows, vocab_size = logits_2d.shape
+        counted = [
+            sp.frequency_penalty != 0.0 or sp.presence_penalty != 0.0
+            for sp in sampling_params_list
+        ]
+        repeated = [sp.repetition_penalty != 1.0 for sp in sampling_params_list]
+        if not any(counted) and not any(repeated):
             return values
 
-        def pad(column: list, neutral: float | int) -> list:
-            # A padded slot repeats the row's first entry, so the scatter
-            # writes one value per token however many slots point at it.
-            filler = column[0] if column else neutral
-            return column + [filler] * (width - len(column))
+        def scatter_rows(id_lists: list[Sequence[int]]) -> mx.array:
+            # Per-row occurrence counts, (rows, vocab) float32. An id outside
+            # the vocabulary adds zero.
+            parts = []
+            for row, ids in enumerate(id_lists):
+                if len(ids):
+                    ids = mx.array(ids, dtype=mx.int32)
+                    valid = (ids >= 0) & (ids < vocab_size)
+                    parts.append((mx.where(valid, ids + row * vocab_size, 0), valid))
+            counts = mx.zeros((num_rows * vocab_size,), dtype=mx.float32)
+            if parts:
+                index = mx.concatenate([index for index, _ in parts])
+                weight = mx.concatenate([valid for _, valid in parts])
+                counts = counts.at[index].add(weight.astype(mx.float32))
+            return counts.reshape(num_rows, vocab_size)
 
-        index = mx.array([pad(r[0], 0) for r in rows], dtype=mx.int32)
-        repetition = mx.array([pad(r[1], 1.0) for r in rows], dtype=mx.float32)
-        # float32 product, as torch forms it, so the result matches bit for bit.
-        frequency = (
-            mx.array([pad(r[2], 0.0) for r in rows], dtype=mx.float32)
-            * (
-                mx.array(
-                    [sp.frequency_penalty for sp in sampling_params_list],
-                    dtype=mx.float32,
-                )[:, None]
+        if any(repeated):
+            seen = scatter_rows(
+                [
+                    [*prompt_ids, *output_ids] if rep else []
+                    for rep, prompt_ids, output_ids in zip(
+                        repeated,
+                        prompt_token_id_lists,
+                        output_token_id_lists,
+                        strict=True,
+                    )
+                ]
             )
-        )
-        presence = mx.array([pad(r[3], 0.0) for r in rows], dtype=mx.float32)
-        seen_values = mx.take_along_axis(values, index, axis=-1)
-        seen_values = mx.where(
-            seen_values > 0, seen_values / repetition, seen_values * repetition
-        )
-        seen_values = seen_values - frequency
-        seen_values = seen_values - presence
-        return mx.put_along_axis(values, index, seen_values, axis=-1)
+            repetition = mx.array(
+                [sp.repetition_penalty for sp in sampling_params_list],
+                dtype=mx.float32,
+            )[:, None]
+            values = mx.where(
+                seen > 0,
+                mx.where(values > 0, values / repetition, values * repetition),
+                values,
+            )
+        if any(counted):
+            counts = scatter_rows(
+                [
+                    output_ids if count else []
+                    for count, output_ids in zip(
+                        counted, output_token_id_lists, strict=True
+                    )
+                ]
+            )
+            frequency = mx.array(
+                [sp.frequency_penalty for sp in sampling_params_list],
+                dtype=mx.float32,
+            )[:, None]
+            presence = mx.array(
+                [sp.presence_penalty for sp in sampling_params_list],
+                dtype=mx.float32,
+            )[:, None]
+            # float32 product, as torch forms it, so the result matches bit
+            # for bit.
+            values = values - frequency * counts
+            values = values - mx.where(counts > 0, presence, 0.0)
+        return values
 
     @classmethod
     def native_sync_tokens(

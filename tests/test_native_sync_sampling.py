@@ -147,6 +147,44 @@ class TestNativePenalties:
 
         assert torch.equal(torch.tensor(native.tolist()), reference)
 
+    def test_repeated_long_histories_match_vllm_exactly(self) -> None:
+        # Verify rows share a history that grows by one draft per row; counts
+        # above one, a row without penalties between penalized rows, and
+        # signed zeros must all come out as vLLM's full-vocabulary penalties.
+        logits = _logits(4, seed=5)
+        logits = mx.where(mx.arange(VOCAB_SIZE) % 97 == 0, -0.0, logits)
+        rng = np.random.default_rng(1)
+        history = rng.integers(0, 50, 3000).tolist()
+        outputs = [history, history + [7], history + [7, 900], history[:10]]
+        params = [
+            SamplingParams(presence_penalty=2.0, frequency_penalty=0.1),
+            SamplingParams(presence_penalty=2.0, frequency_penalty=0.1),
+            SamplingParams(),
+            SamplingParams(frequency_penalty=-0.3),
+        ]
+        prompts = [[1, 2]] * 4
+
+        native = SamplingBatch.native_penalized_logits(logits, params, prompts, outputs)
+        reference = _torch_penalized(logits, params, prompts, outputs)
+
+        assert torch.equal(torch.tensor(native.tolist()), reference)
+        assert np.array_equal(
+            np.signbit(np.array(native[2])), np.signbit(np.array(logits[2]))
+        )
+
+    def test_ids_outside_the_vocabulary_are_ignored(self) -> None:
+        logits = _logits(2, seed=6)
+        params = [SamplingParams(presence_penalty=1.0, repetition_penalty=1.2)] * 2
+
+        native = SamplingBatch.native_penalized_logits(
+            logits, params, [[-1, 3], [VOCAB_SIZE]], [[VOCAB_SIZE + 5, 4], [-2]]
+        )
+        expected = SamplingBatch.native_penalized_logits(
+            logits, params, [[3], []], [[4], []]
+        )
+
+        assert mx.array_equal(native, expected)
+
 
 class TestSampleFromLogits:
     def test_greedy_rows_with_penalties_match_the_torch_sampler(self) -> None:
