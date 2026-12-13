@@ -1657,6 +1657,38 @@ def _layer_plan(layer: Any) -> _LayerPlan | None:
     return plan
 
 
+def head_layer_call(
+    layer: Any,
+    hidden_states: mx.array,
+    mask: Any,
+    cache: Any,
+    position_ids: Any,
+) -> mx.array | None:
+    """One decoder layer of the MTP head on ``(1, T, C*H)`` rows of one request.
+
+    The per-token blocks run as ``T`` one-token rows; attention sees the span
+    with the head's own cache. Returns None when the layer has no fast plan.
+    """
+    if not _enabled or hidden_states.dtype not in (mx.bfloat16, mx.float16):
+        return None
+    if "ple" in layer or layer.is_linear:
+        return None
+    plan = _layer_plan(layer)
+    if plan is None:
+        return None
+    shape = hidden_states.shape
+    rows = hidden_states.reshape(-1, 1, shape[-1])
+    mixed, inj, _ = plan.attn_residual(rows)
+    branch = layer.self_attn(
+        mixed.reshape(1, -1, mixed.shape[-1]),
+        mask=mask,
+        cache=cache,
+        position_ids=position_ids,
+    ).reshape(-1, 1, mixed.shape[-1])
+    mixed, inj, rows = plan.mlp_residual(rows, (branch, inj))
+    return plan.moe(mixed, rows, inj).reshape(shape)
+
+
 # Verify steps with more packed rows than this stay on the reference path.
 _MAX_VERIFY_ROWS = 64
 

@@ -56,6 +56,39 @@ def load_qwen4_mtp_head(model_path: str) -> Any:
     return head
 
 
+def _forward_hidden(
+    head: Any,
+    token_embed: mx.array,
+    hidden: mx.array,
+    tokens: mx.array,
+    cache: list[Any],
+) -> tuple[mx.array, mx.array]:
+    """``head._forward_hidden`` with each layer on the Qwen4 fast path.
+
+    A layer without a fast plan (or with fast decode off) runs the head's own
+    module.
+    """
+    from mlx_vlm.models.qwen3_5.language import _create_qwen3_5_attention_mask
+
+    from vllm_metal.attention.impls.qwen4_fast import head_layer_call
+
+    hidden = head.fuse_inputs(token_embed, hidden)
+    position_ids = head._position_ids(length=tokens.shape[1])
+    mask = _create_qwen3_5_attention_mask(hidden, cache[0])
+    for layer, layer_cache in zip(head.layers, cache, strict=True):
+        out = head_layer_call(layer, hidden, mask, layer_cache, position_ids)
+        if out is None:
+            out = layer(
+                hidden,
+                tokens,
+                mask=mask,
+                cache=layer_cache,
+                position_ids=position_ids,
+            )
+        hidden = out
+    return head.hyper_connection_mixer(hidden), hidden
+
+
 class _HiddenCapture:
     """Keeps the input of the target's final hyper-connection mixer."""
 
@@ -142,8 +175,8 @@ class Qwen4MTPProposer(NoOwnKVProposer):
     ) -> tuple[mx.array, mx.array]:
         head = self._head
         head._next_position = position
-        logits_hidden, state = head._forward_hidden(
-            self._embed(tokens), hidden, tokens, session.cache
+        logits_hidden, state = _forward_hidden(
+            head, self._embed(tokens), hidden, tokens, session.cache
         )
         return logits_hidden[:, -1:], state[:, -1:]
 

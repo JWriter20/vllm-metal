@@ -197,6 +197,40 @@ def test_moe_block_matches_reference(layer, rows, fused) -> None:
     _assert_close(got, want, steps=3)
 
 
+@pytest.mark.parametrize("rows", [1, 3])
+def test_head_layer_call_matches_the_layer(rows) -> None:
+    """The MTP head's decoder layer on the fast blocks matches its own call.
+
+    A full-attention layer with its own (non-paged) cache: a context chunk,
+    then ``rows`` new tokens of the same request.
+    """
+    lm = _small_quantized_model().language_model
+    index = next(i for i, layer in enumerate(lm.model.layers) if not layer.is_linear)
+    decoder_layer = lm.model.layers[index]
+    width = lm.args.hc_count * lm.args.hidden_size
+    context = mx.random.normal((1, 8, width)).astype(mx.bfloat16)
+    new = mx.random.normal((1, rows, width)).astype(mx.bfloat16)
+    ids = mx.zeros((1, 8 + rows), dtype=mx.int32)
+
+    def run(fast: bool) -> mx.array:
+        cache = lm.make_cache()[index]
+        positions = mx.arange(8)[None]
+        decoder_layer(context, ids[:, :8], None, cache, positions)
+        positions = (8 + mx.arange(rows))[None]
+        mask = "causal" if rows > 1 else None
+        if not fast:
+            return decoder_layer(new, ids[:, 8:], mask, cache, positions)
+        qwen4_fast.set_enabled(True)
+        try:
+            out = qwen4_fast.head_layer_call(decoder_layer, new, mask, cache, positions)
+        finally:
+            qwen4_fast.set_enabled(False)
+        assert out is not None
+        return out
+
+    _assert_close(run(True), run(False), 8)
+
+
 def _gdn_step_reference(inner, projected, conv_state, recurrent_state):
     """One GDN decode step in float32 MLX ops, the order of mlx-vlm's layer."""
     kd, vd = inner.key_dim, inner.value_dim
