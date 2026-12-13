@@ -42,13 +42,8 @@ def _unwrap(module: Any) -> Any:
     return getattr(module, "base_layer", module)
 
 
-def load_qwen4_mtp_head(model_path: str, expert_bits: int = 0) -> Any:
-    """Load the MTP head bundled in a Qwen4 checkpoint (``mtp.*`` tensors).
-
-    ``expert_bits`` quantizes an unquantized head the way the served one is
-    laid out (router dense, other projections 8-bit), so that it takes the
-    fast decode blocks.
-    """
+def load_qwen4_mtp_head(model_path: str) -> Any:
+    """Load the MTP head bundled in a Qwen4 checkpoint (``mtp.*`` tensors)."""
     from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
 
     path = Path(model_path)
@@ -57,31 +52,8 @@ def load_qwen4_mtp_head(model_path: str, expert_bits: int = 0) -> Any:
     if splitter is None:
         raise ValueError(f"{model_path} carries no Qwen4 MTP head")
     head = splitter.load(path, source_config=config)
-    if expert_bits:
-        if expert_bits not in (4, 8):
-            raise ValueError("VLLM_METAL_MTP_HEAD_EXPERT_BITS must be 0, 4 or 8")
-        _quantize_head(head, expert_bits)
     mx.eval(head.parameters())
     return head
-
-
-def _quantize_head(head: Any, expert_bits: int) -> None:
-    import mlx.nn as nn
-
-    def spec(path: str, module: Any) -> dict[str, int] | bool:
-        if isinstance(module, nn.QuantizedLinear) or not hasattr(
-            module, "to_quantized"
-        ):
-            return False
-        if path.endswith("mlp.gate") or "norm" in path:
-            return False
-        if "switch_mlp" in path:
-            return {"group_size": 64, "bits": expert_bits}
-        if "shared_expert." in path:
-            return {"group_size": 128, "bits": 8}
-        return {"group_size": 64, "bits": 8}
-
-    nn.quantize(head, class_predicate=spec)
 
 
 def _forward_hidden(
@@ -184,12 +156,8 @@ class Qwen4MTPProposer(NoOwnKVProposer):
 
     @classmethod
     def build(cls, runner: MetalModelRunner) -> Qwen4MTPProposer:
-        path = envs.VLLM_METAL_MTP_HEAD_PATH or runner.model_config.model
-        bits = envs.VLLM_METAL_MTP_HEAD_EXPERT_BITS
-        head = load_qwen4_mtp_head(path, bits)
-        logger.info(
-            "Qwen4 MTP head loaded from %s (expert bits %s)", path, bits or "as stored"
-        )
+        head = load_qwen4_mtp_head(runner.model_config.model)
+        logger.info("Qwen4 MTP head loaded from %s", runner.model_config.model)
         return cls(runner, head)
 
     def needs_target_hidden_states(self, decode_segments, *, has_final_prefill):
