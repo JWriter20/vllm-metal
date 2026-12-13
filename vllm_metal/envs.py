@@ -124,6 +124,8 @@ if TYPE_CHECKING:
     VLLM_METAL_QWEN4_FAST_DECODE_CHECK: bool = False
     VLLM_METAL_SPEC_SAMPLED_VERIFY: bool = True
     VLLM_METAL_MTP_MAX_BATCH: int = 2
+    VLLM_METAL_MTP_HEAD_PATH: str | None = None
+    VLLM_METAL_MTP_HEAD_EXPERT_BITS: int = 0
     VLLM_METAL_COMPILED_MLP: bool = False
     VLLM_METAL_NATIVE_SAMPLING: bool = True
     VLLM_METAL_DECODE_FIRST_PREFILL_TOKENS: int = 0
@@ -204,6 +206,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # steps run as plain decode steps and drop the head's per-request caches
     # (drafting resumes, with less context, once the batch shrinks).
     "VLLM_METAL_MTP_MAX_BATCH": _int("VLLM_METAL_MTP_MAX_BATCH", 2, minimum=0),
+    # A checkpoint to take the Qwen4 MTP head (``mtp.*`` tensors) from instead
+    # of the served one, e.g. the unquantized original.
+    "VLLM_METAL_MTP_HEAD_PATH": lambda: os.getenv("VLLM_METAL_MTP_HEAD_PATH") or None,
+    # Quantize an unquantized MTP head at load: its experts to this many bits
+    # (4 or 8), its other projections to 8, the router left dense. "0": keep
+    # the head as loaded.
+    "VLLM_METAL_MTP_HEAD_EXPERT_BITS": _int(
+        "VLLM_METAL_MTP_HEAD_EXPERT_BITS", 0, minimum=0
+    ),
     # Compiled stateless-MLP dispatch (opt-in): decode-shaped MLP/MoE
     # block calls run through an mx.compile trace, fusing the per-layer
     # elementwise glue. Bitwise-identical on the quantized serving path;
