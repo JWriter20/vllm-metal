@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1497,14 +1498,16 @@ def test_add_adapter_rejects_embedding_lora_metal_cannot_apply(extra: str) -> No
     assert manager.list_adapters() == set()
 
 
-def test_add_adapter_rejects_moe_expert_lora_metal_cannot_apply() -> None:
+@pytest.mark.parametrize("experts", ["experts.{}", "switch_mlp"])
+def test_add_adapter_rejects_moe_expert_lora_metal_cannot_apply(experts) -> None:
     """Metal does not wrap mlx_lm SwitchLinear experts, so an adapter with
     expert LoRA would serve without those deltas; the load must fail instead."""
-    adapter = _adapter_with_extra_module("model.layers.0.mlp.experts.0.gate_proj")
-    for name in (
-        "model.layers.0.mlp.experts.1.gate_proj",
-        "model.layers.1.mlp.experts.0.gate_proj",
-    ):
+    first, *others = (
+        f"model.layers.{layer}.mlp.{experts.format(expert)}.gate_proj"
+        for layer, expert in ((0, 0), (0, 1), (1, 0))
+    )
+    adapter = _adapter_with_extra_module(first)
+    for name in others:
         adapter.weights[name] = dataclasses.replace(
             adapter.weights["fc1"], module_name=name
         )
@@ -1517,7 +1520,8 @@ def test_add_adapter_rejects_moe_expert_lora_metal_cannot_apply() -> None:
     )
     with pytest.raises(
         ValueError,
-        match=r"\['model\.layers\.\*\.mlp\.experts\.\*\.gate_proj'\].*cannot apply",
+        match=re.escape(f"['model.layers.*.mlp.{experts.format('*')}.gate_proj']")
+        + ".*cannot apply",
     ):
         manager.add_adapter(adapter)
     assert manager.list_adapters() == set()

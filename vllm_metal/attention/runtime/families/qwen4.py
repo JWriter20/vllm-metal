@@ -82,6 +82,13 @@ class Qwen4PLEConfig:
 # flattens qwen4_moe checkpoints as qwen4_moe_text.
 QWEN4_MODEL_TYPES = frozenset({"qwen4_exp_text", "qwen4_moe_text"})
 
+
+def is_qwen4_config(model_config: Any) -> bool:
+    """Whether a vLLM model config is a Qwen4 MoE."""
+    text_config = getattr(model_config, "hf_text_config", None)
+    return getattr(text_config, "model_type", None) in QWEN4_MODEL_TYPES
+
+
 PLE_STATE_KIND = StateKindSpec(
     wrapper_cls=PLEPagedWrapper,
     is_state_module=is_ple_layer,

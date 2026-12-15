@@ -1225,7 +1225,15 @@ class MetalPlatform(Platform):
         SwitchMLP layers of one in-process generation model. Features that
         reshape those layers or split the model are not covered, and the
         PyTorch MPS runner loads no mlx-lm model.
+
+        Qwen4 runs its experts from fixed pools instead (``expert_pool``).
+        Adapters there sit on the layers around the experts, and the MTP head
+        keeps its own experts in memory.
         """
+        from vllm_metal.attention.runtime.families.qwen4 import is_qwen4_config
+
+        qwen4 = is_qwen4_config(vllm_config.model_config)
+        speculative = vllm_config.speculative_config
         if backend != "mlx":
             raise NotImplementedError(
                 "MoE expert offloading is supported on the MLX backend only "
@@ -1236,10 +1244,10 @@ class MetalPlatform(Platform):
             unsupported = f"runner type {vllm_config.model_config.runner_type!r}"
         elif vllm_config.parallel_config.pipeline_parallel_size > 1:
             unsupported = "pipeline parallelism"
-        elif vllm_config.lora_config is not None:
-            unsupported = "LoRA"
-        elif vllm_config.speculative_config is not None:
-            unsupported = "speculative decoding"
+        elif vllm_config.lora_config is not None and not qwen4:
+            unsupported = "LoRA (except on Qwen4)"
+        elif speculative is not None and not (qwen4 and speculative.method == "mtp"):
+            unsupported = "speculative decoding (except MTP on Qwen4)"
         if unsupported is not None:
             raise NotImplementedError(
                 f"MoE expert offloading does not support {unsupported} on Metal."

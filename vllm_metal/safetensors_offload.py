@@ -96,17 +96,22 @@ def find_expert_stacks(
 
     Reads only the safetensors headers.
     """
-    index = _index_checkpoint(model_dir)
+    index = index_checkpoint(model_dir)
     return {
-        path: SafetensorsExpertStack(
-            [
-                _expert_array(index, path, name, projection.num_experts)
-                for name, value in projection.items()
-                if isinstance(value, mx.array)
-            ]
-        )
+        path: SafetensorsExpertStack(expert_arrays(index, path, projection))
         for path, projection in find_expert_projections(model).items()
     }
+
+
+def expert_arrays(
+    index: dict[str, TensorLocation], path: str, projection: nn.Module
+) -> list[SafetensorsMoEInfo]:
+    """Where each array of the expert ``projection`` at ``path`` is stored."""
+    return [
+        _expert_array(index, path, name, projection.num_experts)
+        for name, value in projection.items()
+        if isinstance(value, mx.array)
+    ]
 
 
 def _shard_paths(model_dir: Path) -> list[Path]:
@@ -116,7 +121,7 @@ def _shard_paths(model_dir: Path) -> list[Path]:
     return [model_dir / name for name in indexed_shard_names(index_path)]
 
 
-def _index_checkpoint(model_dir: Path) -> dict[str, TensorLocation]:
+def index_checkpoint(model_dir: Path) -> dict[str, TensorLocation]:
     index: dict[str, TensorLocation] = {}
     for path in _shard_paths(model_dir):
         with path.open("rb") as handle:

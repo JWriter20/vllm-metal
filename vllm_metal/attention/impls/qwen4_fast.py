@@ -1217,11 +1217,19 @@ class _MoE:
             and switch.gate_proj.group_size == switch.up_proj.group_size
             and switch.gate_proj.group_size % (h // 32) == 0
             and switch.down_proj.group_size % (self.inter // 32) == 0
-            and switch.down_proj.weight.shape[:2] == (e, h)
+            and switch.down_proj.weight.shape[1] == h
+            # Offloaded layers hold some of the experts, in numbered slots.
+            and (hasattr(switch, "begin") or switch.down_proj.weight.shape[0] == e)
         )
 
-    def __call__(self, x: mx.array, hyper: mx.array, inj: mx.array) -> mx.array:
-        """Return ``hyper`` with the MoE branch of ``x`` injected."""
+    def __call__(
+        self, x: mx.array, hyper: mx.array, inj: mx.array, in_order: bool = False
+    ) -> mx.array:
+        """Return ``hyper`` with the MoE branch of ``x`` injected.
+
+        ``in_order``: the next layer's MoE is called before anything evaluates
+        the result, which lets an offloaded layer bring its experts in then.
+        """
         module = self.module
         rows = x.shape[0]
         dtype = x.dtype
@@ -1257,6 +1265,27 @@ class _MoE:
             output_shapes=[(rows, 1, k), (rows, k)],
             output_dtypes=[mx.uint32, mx.float32],
         )
+        if hasattr(switch, "begin"):
+            inds = switch.begin_later(inds) if in_order else switch.begin(inds)
+            return switch.end(self._experts(x, hyper, inj, inds, picked, fused))
+        return self._experts(x, hyper, inj, inds, picked, fused)
+
+    def _experts(
+        self,
+        x: mx.array,
+        hyper: mx.array,
+        inj: mx.array,
+        inds: mx.array,
+        picked: mx.array,
+        fused: bool,
+    ) -> mx.array:
+        """The routed and the shared experts, added to ``hyper``."""
+        module = self.module
+        rows, dtype, k = x.shape[0], x.dtype, self.top_k
+        template = [("T", dtype)]
+        shared_expert = module.shared_expert
+        switch = module.switch_mlp
+        shared_modules = (shared_expert.gate_proj, shared_expert.up_proj)
         if fused:
             gate, up, down = switch.gate_proj, switch.up_proj, switch.down_proj
             expert_act = self.expert_act(
@@ -2051,7 +2080,11 @@ def fast_layer_call(
             )
         )
     mixed, inj, hidden_states = plan.mlp_residual(hidden_states, (branch, inj))
-    output = packed(plan.moe(mixed, hidden_states, inj))
+    output = packed(plan.moe(mixed, hidden_states, inj, in_order=True))
+    if hasattr(layer.mlp.switch_mlp, "begin"):
+        # An offloaded layer's experts may not be in place yet, and the next
+        # layer hands this one to the GPU when they are.
+        return output
     if layer.__dict__.get("_q4_fast_index", 0) % _SUBMIT_EVERY == _SUBMIT_EVERY - 1:
         # Hand the layers built so far to the GPU, so that it runs them while
         # Python builds the next ones; otherwise the whole graph build (about

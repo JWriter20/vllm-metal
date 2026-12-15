@@ -147,6 +147,8 @@ Thumbs.db
 # Prebuilt native extension artifacts (built at packaging time, bundled into
 # the wheel as package data; never committed). *.so is covered above.
 vllm_metal/metal/*.metallib
+# Built by `python -m vllm_metal.expert_copy`; also shipped in the wheel.
+vllm_metal/metal/_expert_copy.dylib
 vllm_metal/metal/*.sha256
 vllm_metal/metal/*.toolchain
 vllm_metal/metal/*.build-config

@@ -49,14 +49,18 @@ class _HostNGrams:
         self.sizes = np.array(embedding.ngram_heads_vocab_sizes.tolist(), np.int64)
         self.offsets = np.array(embedding.ngram_heads_offsets.tolist(), np.int64)
         table = embedding.ngram_embedding
-        self.shards = table.shards
+        # A table this plugin left in the checkpoint reads its own rows.
+        self.read_rows = getattr(table, "read_rows", None)
+        self.shards = getattr(table, "shards", ())
         self.shard_offsets = np.array(table.shard_offsets, np.int64)
         self.dims = int(table.dims)
 
     @staticmethod
     def supported(embedding: nn.Module) -> bool:
         table = getattr(embedding, "ngram_embedding", None)
-        return bool(getattr(table, "shards", ())) and hasattr(table, "shard_offsets")
+        return hasattr(table, "read_rows") or (
+            bool(getattr(table, "shards", ())) and hasattr(table, "shard_offsets")
+        )
 
     def ids(self, history: np.ndarray, length: int) -> np.ndarray:
         """Table rows of the last ``length`` tokens of ``(rows, tokens)`` ids."""
@@ -88,6 +92,8 @@ class _HostNGrams:
     def rows(self, ids: np.ndarray) -> mx.array:
         """Embeddings ``(tokens, heads * dims)`` of ``(tokens, heads)`` ids."""
         flat = ids.reshape(-1)
+        if self.read_rows is not None:
+            return self.read_rows(flat).reshape(ids.shape[0], -1)
         shard_of = np.searchsorted(self.shard_offsets, flat, side="right") - 1
         order = np.argsort(shard_of, kind="stable")
         touched, starts = np.unique(shard_of[order], return_index=True)
@@ -294,7 +300,10 @@ class PLEPagedWrapper(nn.Module):
         host = self._host
         embeddings = None
         if host is not None and ctx.request_ids is not None:
-            embeddings, contexts = self._host_lookup(ctx, input_ids, contexts)
+            embeddings, previous, contexts = self._host_lookup(ctx, input_ids, contexts)
+            # Not the gathered rows: nothing in this step reads those, so they
+            # would be evaluated only after the step has written its own.
+            gathered = (tails, previous)
         else:
             fresh = mx.array([offset == 0 for offset in ctx.offsets])[:, None]
             contexts = mx.where(fresh, self._inner.ple_embedding.eos_token_id, contexts)
@@ -387,8 +396,9 @@ class PLEPagedWrapper(nn.Module):
 
     def _host_lookup(
         self, ctx: PagedAttentionContext, input_ids: mx.array, contexts: mx.array
-    ) -> tuple[mx.array, mx.array]:
-        """Embeddings of the step's tokens and each request's next context.
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Embeddings of the step's tokens and each request's context before
+        and after them.
 
         A request's last tokens are kept on the host between its steps; the
         state rows are read back only for a request that resumes from a
@@ -440,7 +450,11 @@ class PLEPagedWrapper(nn.Module):
                     offset + end - start,
                     next_contexts[row],
                 )
-        return host.rows(table_ids), mx.array(next_contexts)
+        return (
+            host.rows(table_ids),
+            mx.array(np.stack(previous)),
+            mx.array(next_contexts),
+        )
 
     def _run(
         self,

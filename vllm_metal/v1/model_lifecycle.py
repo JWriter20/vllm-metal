@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import mlx.core as mx
 import torch
+from mlx.utils import tree_flatten
 from mlx_lm.utils import load_model as mlx_lm_load_model
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 from vllm.logger import init_logger
@@ -20,6 +21,7 @@ from vllm_metal.attention.impls.mla import MLA_DEFAULT_QK_ROPE_HEAD_DIM
 from vllm_metal.attention.patching import find_num_loops
 from vllm_metal.attention.runtime.factory import build_hybrid_runtime_plan
 from vllm_metal.attention.runtime.families.gdn import GDN_STATE_KIND
+from vllm_metal.attention.runtime.families.qwen4 import is_qwen4_config
 from vllm_metal.compat import (
     apply_compat_patches,
     ensure_lfm2_vl_torch_outputs,
@@ -419,10 +421,21 @@ class ModelLifecycle:
         expert_cache_bytes = moe_expert_cache_bytes(
             self._runner.vllm_config.additional_config
         )
-        if expert_cache_bytes and (use_mlx_vlm or awq_loader is not None):
+        pooled_experts = (
+            bool(expert_cache_bytes)
+            and use_mlx_vlm
+            and not is_gguf
+            and is_qwen4_config(model_config)
+        )
+        if (
+            expert_cache_bytes
+            and not pooled_experts
+            and (use_mlx_vlm or awq_loader is not None)
+        ):
             raise NotImplementedError(
-                "MoE expert offloading supports mlx-lm text models and their GGUF "
-                "files only, not AWQ models or models that load through MLX-VLM."
+                "MoE expert offloading supports mlx-lm text models, their GGUF "
+                "files and Qwen4 safetensors checkpoints only, not AWQ models or "
+                "other models that load through MLX-VLM."
             )
 
         inkling_text = (
@@ -457,7 +470,13 @@ class ModelLifecycle:
                     "*.jinja",
                 ],
             )
-            model = mlx_vlm_load_model(model_path, lazy=lazy_weights or inkling_text)
+            model = mlx_vlm_load_model(
+                model_path, lazy=lazy_weights or inkling_text or pooled_experts
+            )
+            if pooled_experts:
+                self._runner._expert_store = self._offload_qwen4(
+                    model, Path(model_path), expert_cache_bytes
+                )
             if inkling_text:
                 model = model.language_model
                 if not lazy_weights:
@@ -512,6 +531,40 @@ class ModelLifecycle:
             loaded_from,
         )
         return model
+
+    @staticmethod
+    def _offload_qwen4(model: Any, model_dir: Path, cache_bytes: int) -> Any:
+        """Leave a lazily loaded Qwen4's routed experts and n-gram table on
+        disk, and load the rest."""
+        from vllm_metal.expert_pool import pool_experts
+        from vllm_metal.ngram_offload import map_ngram_tables
+
+        pools = pool_experts(model, model_dir, cache_bytes)
+        try:
+            table_bytes = map_ngram_tables(model, model_dir)
+            if table_bytes:
+                logger.info(
+                    "Qwen4 n-gram table: %.2f GiB left in the checkpoint files.",
+                    table_bytes / 2**30,
+                )
+            # mlx-vlm leaves floating-point tables on disk itself, but exposes
+            # their lazy arrays for saving: loading those would undo it.
+            on_disk = {
+                f"{path}.weight"
+                for path, module in model.named_modules()
+                if hasattr(module, "_rows")
+            }
+            mx.eval(
+                [
+                    value
+                    for name, value in tree_flatten(model.parameters())
+                    if name not in on_disk
+                ]
+            )
+        except BaseException:
+            pools.close()
+            raise
+        return pools
 
     def _load_gguf_text_model(
         self,

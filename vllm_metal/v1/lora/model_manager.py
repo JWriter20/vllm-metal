@@ -411,7 +411,11 @@ class MLXLoRAModelManager:
         unsupported = {
             name
             for name in adapter.weights.keys() - consumed
-            if (name.rsplit(".", 1)[-1] in _EMBEDDING_MODULES or ".experts" in name)
+            if (
+                name.rsplit(".", 1)[-1] in _EMBEDDING_MODULES
+                or ".experts" in name
+                or ".switch_mlp" in name
+            )
             and is_in_target_modules(name, self.lora_config.target_modules)
             and name.rsplit(".", 1)[-1] not in self._disabled_embedding_modules
         }

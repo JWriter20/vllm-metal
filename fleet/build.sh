@@ -89,6 +89,8 @@ else
   cp "$wheels"/native/vllm_metal/metal/* vllm_metal/metal/
   cp "$wheels"/native/vllm_metal/pytorch_backend/* vllm_metal/pytorch_backend/
 fi
+# Plain C, outside the check above: the Command Line Tools always build it.
+"$py" -m vllm_metal.expert_copy
 
 "$UV" pip install -q --python "$py" setuptools wheel
 "$py" -m pip --version >/dev/null 2>&1 || "$UV" pip install -q --python "$py" pip
@@ -96,9 +98,10 @@ fi
 wheel=$(ls "$wheels"/vllm_metal-"$version"-*.whl)
 "$py" - "$wheel" <<'PY'
 import sys, zipfile
+from vllm_metal.expert_copy import LIBRARY
 from vllm_metal.metal.build import METALLIB_NAMES, NAX_METALLIB_NAME, metallib_path, mlx_version_path, output_path
 names = {n.rsplit("/", 1)[-1] for n in zipfile.ZipFile(sys.argv[1]).namelist()}
-want = [output_path().name, mlx_version_path().name] + [metallib_path(n).name for n in (*METALLIB_NAMES, NAX_METALLIB_NAME)]
+want = [LIBRARY.name, output_path().name, mlx_version_path().name] + [metallib_path(n).name for n in (*METALLIB_NAMES, NAX_METALLIB_NAME)]
 missing = [w for w in want if w not in names]
 sys.exit(f"wheel is missing native artifacts: {missing}" if missing else 0)
 PY
